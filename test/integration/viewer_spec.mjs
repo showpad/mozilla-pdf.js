@@ -17,18 +17,93 @@ import {
   awaitPromise,
   closePages,
   createPromise,
+  decodePNG,
   getRect,
   getSpanRectFromText,
   loadAndWait,
+  pinch,
   scrollIntoView,
   showViewsManager,
+  switchToEditor,
   waitAndClick,
   waitForPageChanging,
   waitForPageRendered,
+  waitForTextToBe,
 } from "./test_utils.mjs";
-import { PNG } from "pngjs";
+import path from "path";
+
+const __dirname = import.meta.dirname;
+
+async function openLayersView(page) {
+  await showViewsManager(page);
+  await waitAndClick(page, "#viewsManagerSelectorButton");
+  await waitAndClick(page, "#layersViewMenu");
+
+  const selector = "#layersView input[type='checkbox']";
+  await page.waitForSelector(selector);
+  return page.$$(selector);
+}
 
 describe("PDF viewer", () => {
+  describe("EFOpen attachments", () => {
+    let pages;
+
+    beforeEach(async () => {
+      pages = await loadAndWait(
+        "auth-event-ef-open.pdf",
+        ".textLayer .endOfContent",
+        "page-fit"
+      );
+    });
+
+    afterEach(async () => {
+      if (pages) {
+        await closePages(pages);
+      }
+    });
+
+    it("keeps rendering after cancelling attachment password prompt", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          // Open the views manager sidebar.
+          await showViewsManager(page);
+
+          // Open the view selector menu.
+          await page.click("#viewsManagerSelectorButton");
+
+          // Check that the attachments option is not disabled.
+          await page.waitForSelector("#attachmentsViewMenu", { visible: true });
+          const attachmentsEnabled = await page.$eval(
+            "#attachmentsViewMenu",
+            el => !el.disabled
+          );
+          expect(attachmentsEnabled)
+            .withContext(`In ${browserName}`)
+            .toBeTrue();
+
+          // Switch to the attachments view.
+          await page.click("#attachmentsViewMenu");
+          await page.waitForSelector("#attachmentsView a", { timeout: 0 });
+
+          await page.click("#attachmentsView a");
+          await page.waitForSelector("#passwordDialog[open]", { timeout: 0 });
+          await waitAndClick(page, "#passwordCancel");
+
+          const stillRendered = await page.evaluate(() => {
+            const textLayer = document.querySelector(
+              ".page[data-page-number='1'] .textLayer .endOfContent"
+            );
+            const canvas = document.querySelector(
+              ".page[data-page-number='1'] canvas"
+            );
+            return !!textLayer && !!canvas;
+          });
+          expect(stillRendered).withContext(`In ${browserName}`).toBeTrue();
+        })
+      );
+    });
+  });
+
   describe("Zoom origin", () => {
     let pages;
 
@@ -46,7 +121,7 @@ describe("PDF viewer", () => {
       await closePages(pages);
     });
 
-    async function waitForTextAfterZoom(page, originX, originY, scale, text) {
+    async function zoomAt(page, point, scale) {
       const handlePromise = await createPromise(page, resolve => {
         const callback = e => {
           if (e.pageNumber === 2) {
@@ -69,14 +144,10 @@ describe("PDF viewer", () => {
           });
         },
         scale,
-        [originX, originY]
+        point
       );
 
       await awaitPromise(handlePromise);
-
-      await page.waitForFunction(
-        `document.elementFromPoint(${originX}, ${originY})?.textContent === "${text}"`
-      );
     }
 
     it("supports specifying a custom origin", async () => {
@@ -92,9 +163,26 @@ describe("PDF viewer", () => {
           const rect = await getSpanRectFromText(page, 2, text);
           const originX = rect.x + rect.width / 2;
           const originY = rect.y + rect.height / 2;
+          const origin = [originX, originY];
 
-          await waitForTextAfterZoom(page, originX, originY, 2, text);
-          await waitForTextAfterZoom(page, originX, originY, 0.8, text);
+          for (const scale of [2, 0.8]) {
+            await zoomAt(page, origin, scale);
+
+            const { x, y, width, height } = await getSpanRectFromText(
+              page,
+              2,
+              text
+            );
+            const context = `In ${browserName} after zooming by ${scale}`;
+            expect(originX).withContext(context).toBeGreaterThanOrEqual(x);
+            expect(originX)
+              .withContext(context)
+              .toBeLessThanOrEqual(x + width);
+            expect(originY).withContext(context).toBeGreaterThanOrEqual(y);
+            expect(originY)
+              .withContext(context)
+              .toBeLessThanOrEqual(y + height);
+          }
         })
       );
     });
@@ -134,6 +222,101 @@ describe("PDF viewer", () => {
     });
   });
 
+  describe("Zoom while scrolling (bug 1915803)", () => {
+    let pages;
+
+    beforeEach(async () => {
+      pages = await loadAndWait(
+        "tracemonkey.pdf",
+        ".textLayer .endOfContent",
+        "page-width"
+      );
+    });
+
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    it("allows pinching during scrolling while blocking Ctrl+wheel", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          for (const { scrolling, ctrlKeyDown, zoomed } of [
+            { scrolling: true, ctrlKeyDown: true, zoomed: false },
+            { scrolling: true, ctrlKeyDown: false, zoomed: true },
+            { scrolling: false, ctrlKeyDown: true, zoomed: true },
+          ]) {
+            // Check in an animation frame: a zoom moves the scroll position
+            // synchronously but the `scroll` event only comes with the next
+            // frame, before the rAF callbacks.
+            await page.waitForFunction(
+              () =>
+                new Promise(resolve => {
+                  requestAnimationFrame(() =>
+                    resolve(!window.PDFViewerApplication._isScrolling)
+                  );
+                })
+            );
+            const result = await page.evaluate(
+              (shouldScroll, withCtrlKey) => {
+                const app = window.PDFViewerApplication;
+                const zoom = () => {
+                  if (withCtrlKey) {
+                    // Don't use `page.keyboard.down/up`: the key must be
+                    // pressed in the same task as the wheel event.
+                    window.dispatchEvent(
+                      new KeyboardEvent("keydown", { key: "Control" })
+                    );
+                  }
+                  const { currentScale } = app.pdfViewer;
+                  const isScrolling = app._isScrolling;
+                  window.dispatchEvent(
+                    new WheelEvent("wheel", {
+                      // Use a full tick for Ctrl+wheel, less for pinching.
+                      deltaY: withCtrlKey ? -30 : -3,
+                      deltaMode: WheelEvent.DOM_DELTA_PIXEL,
+                      ctrlKey: true,
+                      cancelable: true,
+                    })
+                  );
+                  if (withCtrlKey) {
+                    window.dispatchEvent(
+                      new KeyboardEvent("keyup", { key: "Control" })
+                    );
+                  }
+                  return {
+                    isScrolling,
+                    zoomed: app.pdfViewer.currentScale !== currentScale,
+                  };
+                };
+                if (!shouldScroll) {
+                  return zoom();
+                }
+
+                const container = document.getElementById("viewerContainer");
+                return new Promise(resolve => {
+                  // Dispatch within the scroll listener, after the viewer sets
+                  // `_isScrolling`, so scrollend or its timeout can't reset it
+                  // before the wheel event is handled.
+                  container.addEventListener("scroll", () => resolve(zoom()), {
+                    once: true,
+                  });
+                  container.scrollBy({ top: 1000 });
+                });
+              },
+              scrolling,
+              ctrlKeyDown
+            );
+            expect(result)
+              .withContext(
+                `In ${browserName}: scrolling=${scrolling}, ctrlKeyDown=${ctrlKeyDown}`
+              )
+              .toEqual({ isScrolling: scrolling, zoomed });
+          }
+        })
+      );
+    });
+  });
+
   describe("Zoom commands", () => {
     let pages;
 
@@ -159,7 +342,7 @@ describe("PDF viewer", () => {
             );
             expect(scrollTop < 100)
               .withContext(`In ${browserName}`)
-              .toBe(true);
+              .toBeTrue();
           }
         })
       );
@@ -167,87 +350,6 @@ describe("PDF viewer", () => {
   });
 
   describe("CSS-only zoom", () => {
-    function createPromiseForFirstPageRendered(page) {
-      return createPromise(page, (resolve, reject) => {
-        const controller = new AbortController();
-        window.PDFViewerApplication.eventBus.on(
-          "pagerendered",
-          ({ pageNumber, timestamp }) => {
-            if (pageNumber === 1) {
-              resolve(timestamp);
-              controller.abort();
-            }
-          },
-          { signal: controller.signal }
-        );
-        setTimeout(reject, 1000, new Error("Timeout"));
-      });
-    }
-
-    describe("forced (maxCanvasPixels: 0)", () => {
-      let pages;
-
-      beforeEach(async () => {
-        pages = await loadAndWait(
-          "tracemonkey.pdf",
-          ".textLayer .endOfContent",
-          null,
-          null,
-          { maxCanvasPixels: 0 }
-        );
-      });
-
-      afterEach(async () => {
-        await closePages(pages);
-      });
-
-      it("respects drawing delay when zooming out", async () => {
-        await Promise.all(
-          pages.map(async ([browserName, page]) => {
-            const promise = await createPromiseForFirstPageRendered(page);
-
-            const start = await page.evaluate(() => {
-              const startTime = performance.now();
-              window.PDFViewerApplication.pdfViewer.decreaseScale({
-                drawingDelay: 100,
-                scaleFactor: 0.9,
-              });
-              return startTime;
-            });
-
-            const end = await awaitPromise(promise);
-
-            expect(end - start)
-              .withContext(`In ${browserName}`)
-              .toBeGreaterThanOrEqual(100);
-          })
-        );
-      });
-
-      it("respects drawing delay when zooming in", async () => {
-        await Promise.all(
-          pages.map(async ([browserName, page]) => {
-            const promise = await createPromiseForFirstPageRendered(page);
-
-            const start = await page.evaluate(() => {
-              const startTime = performance.now();
-              window.PDFViewerApplication.pdfViewer.increaseScale({
-                drawingDelay: 100,
-                scaleFactor: 1.1,
-              });
-              return startTime;
-            });
-
-            const end = await awaitPromise(promise);
-
-            expect(end - start)
-              .withContext(`In ${browserName}`)
-              .toBeGreaterThanOrEqual(100);
-          })
-        );
-      });
-    });
-
     describe("triggers when going bigger than maxCanvasPixels", () => {
       let pages;
 
@@ -415,7 +517,7 @@ describe("PDF viewer", () => {
 
             const element = await page.$(`.page[data-page-number="1"]`);
             const png = await element.screenshot({ type: "png" });
-            const pageImage = PNG.sync.read(Buffer.from(png));
+            const pageImage = await decodePNG(png);
             let buffer = new Uint32Array(pageImage.data.buffer);
 
             // Search for the first red pixel.
@@ -424,7 +526,7 @@ describe("PDF viewer", () => {
 
             expect(buffer.every(x => x === 0xff0000ff))
               .withContext(`In ${browserName}, in the ${i}th zoom in`)
-              .toBe(true);
+              .toBeTrue();
 
             const currentScale = await page.evaluate(
               () => window.PDFViewerApplication.pdfViewer.currentScale
@@ -435,6 +537,218 @@ describe("PDF viewer", () => {
           }
         })
       );
+    });
+  });
+
+  describe("Canvas isn't cropped (bug 2094402)", () => {
+    let pages;
+
+    beforeEach(async () => {
+      // At 60% zoom and DPR 1.5, the 489.6 x 633.6 viewport is rounded
+      // down to 488 x 632 CSS pixels.
+      pages = await loadAndWait(
+        "bug2094402.pdf",
+        ".textLayer .endOfContent",
+        "60",
+        {
+          earlySetup: () => {
+            Object.defineProperty(window, "devicePixelRatio", { value: 1.5 });
+          },
+        },
+        { capCanvasAreaFactor: -1 },
+        { width: 800, height: 1000 }
+      );
+    });
+
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    it("must render the page edges when the page dimensions are rounded", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const wrapper = await page.$(".canvasWrapper");
+          const { data, width, height } = await decodePNG(
+            await wrapper.screenshot({ type: "png" })
+          );
+          const redAt = (x, y) => data[4 * (y * width + x)];
+
+          // The PDF has a black frame on a white background. Check each
+          // midpoint away from the corners, where two edges meet.
+          expect(redAt(Math.floor(width / 2), height - 1))
+            .withContext(`In ${browserName}, bottom edge`)
+            .toBeLessThan(0x40);
+          expect(redAt(width - 1, Math.floor(height / 2)))
+            .withContext(`In ${browserName}, right edge`)
+            .toBeLessThan(0x40);
+        })
+      );
+    });
+
+    it("must keep the canvas dimensions when a page is redrawn", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const getCanvasSize = () =>
+            page.$eval(".canvasWrapper canvas", ({ width, height }) => [
+              width,
+              height,
+            ]);
+          const size = await getCanvasSize();
+
+          // Simulate the page being evicted from the cache and redrawn.
+          const handle = await waitForPageRendered(page);
+          await page.evaluate(() => {
+            const { pdfViewer } = window.PDFViewerApplication;
+            pdfViewer.getPageView(0).reset();
+            pdfViewer.update();
+          });
+          await awaitPromise(handle);
+
+          expect(await getCanvasSize())
+            .withContext(`In ${browserName}`)
+            .toEqual(size);
+        })
+      );
+    });
+  });
+
+  describe("Page background under the canvas (bug 2070624)", () => {
+    let pages;
+
+    beforeEach(async () => {
+      pages = await loadAndWait("tracemonkey.pdf", ".textLayer .endOfContent");
+    });
+
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    it("must only paint the page background when there's no main canvas", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const getBackgroundColor = pageNumber =>
+            page.evaluate(
+              n =>
+                getComputedStyle(
+                  document.querySelector(`.page[data-page-number="${n}"]`)
+                ).backgroundColor,
+              pageNumber
+            );
+
+          expect(await getBackgroundColor(1))
+            .withContext(`In ${browserName}, rendered page`)
+            .toEqual("rgba(0, 0, 0, 0)");
+          expect(await getBackgroundColor(14))
+            .withContext(`In ${browserName}, not rendered page`)
+            .toEqual("rgb(255, 255, 255)");
+
+          const handle = await waitForPageRendered(page, 1);
+          await page.evaluate(() => window.PDFViewerApplication.zoomIn());
+          await awaitPromise(handle);
+
+          expect(await getBackgroundColor(1))
+            .withContext(`In ${browserName}, re-rendered page`)
+            .toEqual("rgba(0, 0, 0, 0)");
+
+          const redrawHandle = await waitForPageRendered(page, 1);
+          const backgroundAfterReset = await page.evaluate(() => {
+            const { pdfViewer } = window.PDFViewerApplication;
+            const pageView = pdfViewer.getPageView(0);
+            pageView.reset();
+            // Capture the placeholder before scheduling a redraw.
+            const { backgroundColor } = getComputedStyle(pageView.div);
+            pdfViewer.update();
+            return backgroundColor;
+          });
+          await awaitPromise(redrawHandle);
+
+          expect(backgroundAfterReset)
+            .withContext(`In ${browserName}, reset page`)
+            .toEqual("rgb(255, 255, 255)");
+          expect(await getBackgroundColor(1))
+            .withContext(`In ${browserName}, redrawn page`)
+            .toEqual("rgba(0, 0, 0, 0)");
+        })
+      );
+    });
+
+    it("must paint the page background when a worker rendering is paused before any frame (issue 22229)", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          await page.evaluate(() => {
+            const { pdfViewer } = window.PDFViewerApplication;
+            const { renderingQueue } = pdfViewer;
+            // Pause at the first onContinue callback.
+            renderingQueue.isHighestPriority = () => false;
+            renderingQueue.renderHighestPriority = () => {};
+            const pageView = pdfViewer.getPageView(0);
+            pageView.reset();
+            pageView.draw().catch(() => {});
+          });
+          await page.waitForFunction(
+            () =>
+              window.PDFViewerApplication.pdfViewer.getPageView(0)
+                .renderingState === 2 /* RenderingStates.PAUSED */
+          );
+
+          const { isWorkerRendering, backgroundColor } = await page.evaluate(
+            () => {
+              const pageView =
+                window.PDFViewerApplication.pdfViewer.getPageView(0);
+              return {
+                isWorkerRendering: pageView.renderTask.isWorkerRendering,
+                backgroundColor: getComputedStyle(pageView.div).backgroundColor,
+              };
+            }
+          );
+
+          expect(isWorkerRendering).withContext(`In ${browserName}`).toBeTrue();
+          expect(backgroundColor)
+            .withContext(`In ${browserName}`)
+            .toEqual("rgb(255, 255, 255)");
+        })
+      );
+    });
+
+    function checkBackgroundOnRenderFailure(keepCanvas) {
+      return Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const result = await page.evaluate(async keep => {
+            const pageView =
+              window.PDFViewerApplication.pdfViewer.getPageView(0);
+            if (keep) {
+              // Keep the canvas from the previous render.
+              pageView.update({});
+            } else {
+              pageView.reset();
+            }
+            // Fail before graphics initialization.
+            pageView._optionalContentConfigPromise = Promise.reject(
+              new Error("Rendering failure")
+            );
+            await pageView.draw().catch(() => {});
+
+            return {
+              canvasCount: pageView.div.querySelectorAll(
+                ".canvasWrapper > canvas"
+              ).length,
+              backgroundColor: getComputedStyle(pageView.div).backgroundColor,
+            };
+          }, keepCanvas);
+          expect(result).withContext(`In ${browserName}`).toEqual({
+            canvasCount: 0,
+            backgroundColor: "rgb(255, 255, 255)",
+          });
+        })
+      );
+    }
+
+    it("must paint the page background when rendering fails before drawing with a kept canvas (issue 22437)", async () => {
+      await checkBackgroundOnRenderFailure(/* keepCanvas = */ true);
+    });
+
+    it("must paint the page background when rendering fails before drawing with a reset canvas (issue 22437)", async () => {
+      await checkBackgroundOnRenderFailure(/* keepCanvas = */ false);
     });
   });
 
@@ -698,6 +1012,33 @@ describe("PDF viewer", () => {
                 );
             });
           });
+
+          it("must paint the page background when only the detail view is left (bug 2070624)", async () => {
+            await forEachPage(async (browserName, page) => {
+              await page.waitForSelector(
+                ".page[data-page-number='1'] canvas:nth-child(2)"
+              );
+
+              const { canvasCount, backgroundColor } = await page.evaluate(
+                () => {
+                  const pageView =
+                    window.PDFViewerApplication.pdfViewer.getPageView(0);
+                  // Remove only the main canvas.
+                  pageView._resetCanvas();
+                  return {
+                    canvasCount: pageView.div.querySelectorAll("canvas").length,
+                    backgroundColor: getComputedStyle(pageView.div)
+                      .backgroundColor,
+                  };
+                }
+              );
+
+              expect(canvasCount).withContext(`In ${browserName}`).toBe(1);
+              expect(backgroundColor)
+                .withContext(`In ${browserName}`)
+                .toEqual("rgb(255, 255, 255)");
+            });
+          });
         });
 
         describe("when scrolling", () => {
@@ -772,8 +1113,8 @@ describe("PDF viewer", () => {
                 detailCanvasSelector
               );
 
-              expect(isSame).withContext(`In ${browserName}`).toBe(true);
-              expect(rendered).withContext(`In ${browserName}`).toBe(false);
+              expect(isSame).withContext(`In ${browserName}`).toBeTrue();
+              expect(rendered).withContext(`In ${browserName}`).toBeFalse();
             });
           });
         });
@@ -1143,6 +1484,56 @@ describe("PDF viewer", () => {
         });
       });
     });
+
+    describe("when the detail view rendering is cancelled", () => {
+      const forEachPage = setupPages("300%", 1, -1);
+
+      it("must release the cancelled canvas", async () => {
+        await forEachPage(async (browserName, page) => {
+          await page.waitForFunction(
+            () =>
+              window.PDFViewerApplication.pdfViewer.getPageView(0)?.detailView
+                ?.renderingState === /* RenderingStates.FINISHED = */ 3
+          );
+
+          const handle = await createPromise(page, resolve => {
+            const removedCanvases = [];
+            const { remove } = Element.prototype;
+            Element.prototype.remove = function () {
+              if (this instanceof HTMLCanvasElement) {
+                removedCanvases.push(this);
+              }
+              remove.call(this);
+            };
+            const controller = new AbortController();
+            window.PDFViewerApplication.eventBus.on(
+              "pagerender",
+              ({ source }) => {
+                if (source.pageView?.detailView !== source) {
+                  return;
+                }
+                controller.abort();
+                source.reset({ keepCanvas: true });
+                Element.prototype.remove = remove;
+                resolve(removedCanvases.map(c => [c.width, c.height]));
+              },
+              { signal: controller.signal }
+            );
+            const container = document.getElementById("viewerContainer");
+            container.scrollTop += 1600;
+            container.scrollLeft += 1100;
+          });
+          const sizes = await awaitPromise(handle);
+
+          expect(sizes.length)
+            .withContext(`In ${browserName}`)
+            .toBeGreaterThan(0);
+          expect(sizes)
+            .withContext(`In ${browserName}`)
+            .toEqual(sizes.map(() => [0, 0]));
+        });
+      });
+    });
   });
 
   describe("SecondaryToolbar", () => {
@@ -1296,6 +1687,36 @@ describe("PDF viewer", () => {
     });
   });
 
+  describe("File param with a relative URL and a query string (issue 20137)", () => {
+    let pages;
+
+    beforeEach(async () => {
+      // The `file` parameter is `/test/pdfs/basicapi.pdf?token=%2Ffoo`.
+      pages = await loadAndWait(
+        "basicapi.pdf%3Ftoken%3D%252Ffoo",
+        ".textLayer .endOfContent"
+      );
+    });
+
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    it("must not re-encode the file param", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const pdfUrl = await page.evaluate(
+            () => window.PDFViewerApplication.url
+          );
+
+          expect(pdfUrl)
+            .withContext(`In ${browserName}`)
+            .toBe("/test/pdfs/basicapi.pdf?token=%2Ffoo");
+        })
+      );
+    });
+  });
+
   describe("Keyboard scrolling on startup (bug 843653)", () => {
     let pages;
 
@@ -1393,30 +1814,93 @@ describe("PDF viewer", () => {
     });
   });
 
+  describe("Save/download disabled when supportsDownloading is false", () => {
+    let pages;
+
+    beforeEach(async () => {
+      pages = await loadAndWait(
+        "tracemonkey.pdf",
+        ".textLayer .endOfContent",
+        null,
+        null,
+        { supportsDownloading: false }
+      );
+    });
+
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    it("must hide the download buttons and skip save/download", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          await page.waitForSelector("#downloadButton", { hidden: true });
+          await waitAndClick(page, "#secondaryToolbarToggleButton");
+          await page.waitForSelector("#secondaryDownload", { hidden: true });
+
+          const triggered = await page.evaluate(async () => {
+            const app = window.PDFViewerApplication;
+            const calls = [];
+            const saveDocument = app.pdfDocument.saveDocument.bind(
+              app.pdfDocument
+            );
+            app.pdfDocument.saveDocument = (...args) => {
+              calls.push("saveDocument");
+              return saveDocument(...args);
+            };
+
+            // Each bail-out path dispatches a TESTING-only "downloadskipped"
+            // event, so we can deterministically wait for all four attempts to
+            // run to completion.
+            let skipped = 0;
+            const allSkipped = new Promise(resolve => {
+              app.eventBus.on("downloadskipped", function listener() {
+                if (++skipped === 4) {
+                  app.eventBus.off("downloadskipped", listener);
+                  resolve();
+                }
+              });
+            });
+
+            await app.download();
+            await app.save();
+            await app.downloadOrSave();
+            app.eventBus.dispatch("download", { source: null });
+            await allSkipped;
+
+            return { calls, skipped, downloadManager: app.downloadManager };
+          });
+          expect(triggered.downloadManager)
+            .withContext(`In ${browserName}`)
+            .toBeNull();
+          expect(triggered.calls).withContext(`In ${browserName}`).toEqual([]);
+          expect(triggered.skipped).withContext(`In ${browserName}`).toBe(4);
+        })
+      );
+    });
+  });
+
   describe("Pinch-zoom", () => {
     let pages;
 
     beforeEach(async () => {
       pages = await loadAndWait(
         "tracemonkey.pdf",
-        `.page[data-page-number = "1"] .endOfContent`
+        `.page[data-page-number = "1"] .endOfContent`,
+        // Pin the zoom: the drift checked below is proportional to the zoom
+        // level reached at the end of the pinch, and the default `page-fit`
+        // depends on the size of the window.
+        50
       );
     });
 
-    it("keeps the content under the pinch centre fixed on the screen", async () => {
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    it("keeps the content under the pinch center fixed on the screen", async () => {
       await Promise.all(
         pages.map(async ([browserName, page]) => {
-          if (browserName === "firefox") {
-            pending(
-              "Touch events are not supported on devices without touch screen in Firefox."
-            );
-          }
-          if (browserName === "chrome") {
-            pending(
-              "Pinch zoom emulation is not supported for WebDriver BiDi in Chrome."
-            );
-          }
-
           const rect = await getSpanRectFromText(page, 1, "type-stable");
           const originX = rect.x + rect.width / 2;
           const originY = rect.y + rect.height / 2;
@@ -1432,14 +1916,17 @@ describe("PDF viewer", () => {
             };
             window.PDFViewerApplication.eventBus.on("textlayerrendered", cb);
           });
-          const client = await page.target().createCDPSession();
-          await client.send("Input.synthesizePinchGesture", {
-            x: originX,
-            y: originY,
-            scaleFactor: 3,
-            gestureSourceType: "touch",
+          // Spread the two fingers from 50 to 200 pixels apart: the first
+          // moves are swallowed until the distance between them changed by
+          // more than 35 pixels, hence a zoom factor of about 200/85 = 2.4.
+          await pinch(page, {
+            centerX: originX,
+            centerY: originY,
+            startGap: 25,
+            endGap: 100,
           });
           await awaitPromise(rendered);
+
           const spanHandle = await page.evaluateHandle(() =>
             Array.from(
               document.querySelectorAll(
@@ -1447,7 +1934,246 @@ describe("PDF viewer", () => {
               )
             ).find(span => span.textContent.includes("type-stable"))
           );
-          expect(await spanHandle.isIntersectingViewport()).toBeTrue();
+          expect(await spanHandle.isIntersectingViewport())
+            .withContext(`In ${browserName}`)
+            .toBeTrue();
+
+          // The text which was under the fingers must still be at the same
+          // height: only vertically because a page which is larger than its
+          // container isn't centered in it anymore.
+          // A few pixels are tolerated because the origin is preserved by
+          // scrolling: Chrome snaps the scroll offsets to the device pixels and
+          // the discarded fractions show up as a small drift. It's exact in
+          // Firefox, which keeps them.
+          const newRect = await getSpanRectFromText(page, 1, "type-stable");
+          expect(Math.abs(newRect.y + newRect.height / 2 - originY))
+            .withContext(`In ${browserName}`)
+            .toBeLessThan(5);
+        })
+      );
+    });
+
+    it("keeps the content under the fingers when they also move", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const rect = await getSpanRectFromText(page, 1, "type-stable");
+          const originX = rect.x + rect.width / 2;
+          const originY = rect.y + rect.height / 2;
+          const centerDeltaY = -100;
+          const rendered = await createPromise(page, resolve => {
+            const cb = e => {
+              if (e.pageNumber === 1) {
+                window.PDFViewerApplication.eventBus.off(
+                  "textlayerrendered",
+                  cb
+                );
+                resolve();
+              }
+            };
+            window.PDFViewerApplication.eventBus.on("textlayerrendered", cb);
+          });
+          // Spread the fingers, like above, but move them up at the same time:
+          // the zoom origin then follows the gesture instead of being fixed.
+          await pinch(page, {
+            centerX: originX,
+            centerY: originY,
+            centerDeltaY,
+            startGap: 25,
+            endGap: 100,
+          });
+          await awaitPromise(rendered);
+
+          // The text which was under the fingers must have followed them, hence
+          // the same tolerance as above applies.
+          const newRect = await getSpanRectFromText(page, 1, "type-stable");
+          expect(
+            Math.abs(newRect.y + newRect.height / 2 - (originY + centerDeltaY))
+          )
+            .withContext(`In ${browserName}`)
+            .toBeLessThan(5);
+        })
+      );
+    });
+
+    it("keeps the page under the pinch center far from the document start (bug 2100636)", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const pageNumber = "12";
+          await page.evaluate(n => {
+            window.PDFViewerApplication.pdfViewer.currentPageNumber = Number(n);
+          }, pageNumber);
+          const selector = `.page[data-page-number = "${pageNumber}"]`;
+          await page.waitForSelector(`${selector} .endOfContent`);
+
+          const { x, y, width, height } = await getRect(page, selector);
+          const centerX = x + width / 2;
+          const centerY = y + height / 2;
+          const getState = () =>
+            page.evaluate(
+              (cx, cy) => ({
+                scale: window.PDFViewerApplication.pdfViewer.currentScale,
+                pageNumber: document.elementFromPoint(cx, cy)?.closest(".page")
+                  ?.dataset.pageNumber,
+              }),
+              centerX,
+              centerY
+            );
+
+          let state = await getState();
+          expect(state.pageNumber).withContext(browserName).toBe(pageNumber);
+          for (const [startGap, endGap] of [
+            [25, 100],
+            [100, 25],
+          ]) {
+            await pinch(page, { centerX, centerY, startGap, endGap });
+            const previousScale = state.scale;
+            state = await getState();
+            const context = `In ${browserName}, ${startGap} -> ${endGap}`;
+            expect(state.scale).withContext(context).not.toBe(previousScale);
+            expect(state.pageNumber).withContext(context).toBe(pageNumber);
+          }
+        })
+      );
+    });
+
+    it("keeps pinching when going from three fingers back to two", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const getScale = () =>
+            page.evaluate(
+              () => window.PDFViewerApplication.pdfViewer.currentScale
+            );
+          const centerX = 300,
+            centerY = 400;
+          const initialScale = await getScale();
+          const minDistance = await page.evaluate(
+            () =>
+              window.PDFViewerApplication._touchManager
+                .MIN_TOUCH_DISTANCE_TO_PINCH
+          );
+          let scale;
+
+          // Spread the two fingers well past the dead zone, which zooms in.
+          await pinch(page, {
+            centerX,
+            centerY,
+            startGap: 25,
+            endGap: 100,
+            beforeEnd: async ([finger0, finger1]) => {
+              scale = await getScale();
+              expect(scale)
+                .withContext(`In ${browserName}`)
+                .toBeGreaterThan(initialScale);
+
+              // A third finger lands and is lifted right away: the pinch in
+              // progress mustn't have to earn the dead zone all over again.
+              const finger2 = await page.touchscreen.touchStart(
+                centerX,
+                centerY + 200
+              );
+              await finger2.end();
+
+              // Hence this move, at half the dead-zone distance, still zooms.
+              await finger1.move(centerX + 100 + minDistance / 2, centerY);
+            },
+          });
+
+          expect(await getScale())
+            .withContext(`In ${browserName}`)
+            .toBeGreaterThan(scale);
+        })
+      );
+    });
+  });
+
+  describe("Two-finger pan", () => {
+    let pages;
+
+    beforeEach(async () => {
+      pages = await loadAndWait(
+        "tracemonkey.pdf",
+        `.page[data-page-number = "1"] .endOfContent`
+      );
+    });
+
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    const getScrollTop = page =>
+      page.evaluate(() => document.querySelector("#viewerContainer").scrollTop);
+
+    // Return the scroll delta for a two-finger translation without scaling.
+    async function twoFingerDrag(page, dy) {
+      const before = await getScrollTop(page);
+      await pinch(page, {
+        centerX: 200,
+        centerY: 400,
+        centerDeltaY: dy,
+        startGap: 50,
+      });
+      return (await getScrollTop(page)) - before;
+    }
+
+    it("scrolls the viewer when two fingers move together", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const scale = await page.evaluate(
+            () => window.PDFViewerApplication.pdfViewer.currentScale
+          );
+
+          const scrolled = await twoFingerDrag(page, -150);
+
+          // A pure pan changes the scroll position, not the scale. The content
+          // follows the fingers, hence the scrolling matches their movement: a
+          // few pixels are tolerated because Chrome snaps the scroll offsets to
+          // the device pixels.
+          expect(scrolled)
+            .withContext(`In ${browserName}`)
+            .toBeGreaterThan(145);
+          expect(scrolled).withContext(`In ${browserName}`).toBeLessThan(155);
+          expect(
+            await page.evaluate(
+              () => window.PDFViewerApplication.pdfViewer.currentScale
+            )
+          )
+            .withContext(`In ${browserName}`)
+            .toEqual(scale);
+        })
+      );
+    });
+
+    it("scrolls the viewer in highlighting mode", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          // The text layer sets `touch-action: none` in this mode, hence the
+          // scrolling below can only come from this manager, not from the
+          // browser.
+          await switchToEditor("Highlight", page);
+          await page.waitForSelector(".textLayer.highlighting");
+
+          const scrolled = await twoFingerDrag(page, -150);
+          expect(scrolled)
+            .withContext(`In ${browserName}`)
+            .toBeGreaterThan(145);
+          expect(scrolled).withContext(`In ${browserName}`).toBeLessThan(155);
+        })
+      );
+    });
+
+    it("doesn't pan while a dialog is open", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          await page.click("#secondaryToolbarToggleButton");
+          await page.waitForSelector("#secondaryToolbar", { hidden: false });
+          await page.click("#documentProperties");
+          await page.waitForSelector("#documentPropertiesDialog", {
+            hidden: false,
+          });
+
+          expect(await twoFingerDrag(page, -150))
+            .withContext(`In ${browserName}`)
+            .toEqual(0);
         })
       );
     });
@@ -1581,20 +2307,14 @@ describe("PDF viewer", () => {
           );
 
           // Wait for an outline item to receive the "selected" class.
-          const item = await page.waitForSelector(
-            "#outlinesView .treeItemToggler:not(.treeItemsHidden) + a + .treeItems > .treeItem.selected",
-            {
-              visible: true,
-            }
-          );
+          const itemSelector =
+            "#outlinesView .treeItemToggler:not(.treeItemsHidden) + a + .treeItems > .treeItem.selected";
+          const item = await page.waitForSelector(itemSelector, {
+            visible: true,
+          });
           const isVisible = await item.isIntersectingViewport();
           expect(isVisible).withContext(`In ${browserName}`).toBeTrue();
-          const outlineItemText = await item.evaluate(el =>
-            el.textContent.trim()
-          );
-          expect(outlineItemText)
-            .withContext(`In ${browserName}`)
-            .toBe("Fire Lots of Lawyers");
+          await waitForTextToBe(page, itemSelector, "Fire Lots of Lawyers");
         })
       );
     });
@@ -1608,6 +2328,10 @@ describe("PDF viewer", () => {
         "tracemonkey_annotation_on_page_8.pdf",
         `.page[data-page-number = "1"] .endOfContent`
       );
+    });
+
+    afterEach(async () => {
+      await closePages(pages);
     });
 
     it("Check that the top right corner of the annotation is centered vertically", async () => {
@@ -1757,17 +2481,8 @@ describe("PDF viewer", () => {
     it("should restore all layer checkboxes to checked after unchecking them", async () => {
       await Promise.all(
         pages.map(async ([browserName, page]) => {
-          await showViewsManager(page);
-
-          await page.click("#viewsManagerSelectorButton");
-          await page.waitForSelector("#layersViewMenu", { visible: true });
-          await page.click("#layersViewMenu");
-          await page.waitForSelector("#layersView input[type='checkbox']");
-
           // Uncheck all checkboxes.
-          const checkboxes = await page.$$(
-            "#layersView input[type='checkbox']"
-          );
+          const checkboxes = await openLayersView(page);
           for (const checkbox of checkboxes) {
             await checkbox.click();
           }
@@ -1782,6 +2497,269 @@ describe("PDF viewer", () => {
           );
         })
       );
+    });
+  });
+
+  describe("PDFPrintService", () => {
+    let pages;
+
+    function loadPrintTest(filename, selector, setup) {
+      return loadAndWait(filename, selector, null, {
+        prePageSetup: page => page.evaluateOnNewDocument(setup),
+        earlySetup: () => {
+          window.print = () => {
+            window._printResult = window._capturePrint();
+          };
+        },
+      });
+    }
+
+    async function printAndCapture(page) {
+      const result = await createPromise(page, resolve => {
+        window.addEventListener(
+          "afterprint",
+          () => resolve(window._printResult),
+          { once: true }
+        );
+      });
+      await waitAndClick(page, "#printButton");
+      return awaitPromise(result);
+    }
+
+    afterEach(async () => {
+      if (pages) {
+        await closePages(pages);
+        pages = null;
+      }
+    });
+
+    it("prints user-selected layer visibility and retains untouched print defaults (bug 2099520)", async () => {
+      pages = await loadPrintTest("bug2099520.pdf", ".page canvas", () => {
+        window._capturePrint = () => {
+          const layerCount = 4;
+          const image = document.querySelector("#printContainer img");
+          const ctx = new OffscreenCanvas(layerCount, 1).getContext("2d");
+          // Sample the centers of the four layer rectangles.
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(image, 0, 0, layerCount, 1);
+          const { data } = ctx.getImageData(0, 0, layerCount, 1);
+          return Array.from(data).filter((_, index) => index % 4 === 0);
+        };
+      });
+
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const [shown, hidden] = await openLayersView(page);
+          await shown.click();
+          await hidden.click();
+
+          // Hidden layers leave the paper white.
+          expect(await printAndCapture(page))
+            .withContext(`In ${browserName}`)
+            .toEqual([255, 0, 255, 0]);
+        })
+      );
+    });
+
+    it("keeps print image blob URLs accessible until destroy() is called (issue #19988)", async () => {
+      pages = await loadPrintTest(
+        "basicapi.pdf",
+        ".textLayer .endOfContent",
+        () => {
+          // Track blob URLs created after print rendering starts.
+          let trackPrintURLs = false;
+          const printURLs = [];
+          const createObjectURL = URL.createObjectURL.bind(URL);
+          URL.createObjectURL = blob => {
+            const url = createObjectURL(blob);
+            if (trackPrintURLs) {
+              printURLs.push(url);
+            }
+            return url;
+          };
+          window.addEventListener("beforeprint", () => {
+            trackPrintURLs = true;
+          });
+
+          window._capturePrint = () => {
+            if (navigator.userAgent.includes("Firefox")) {
+              // Firefox re-fetches blob URLs when rendering the preview.
+              return Promise.allSettled(printURLs.map(url => fetch(url))).then(
+                results => results.map(({ status }) => status === "fulfilled")
+              );
+            }
+            // Chrome uses the images that were already decoded.
+            return Array.from(
+              document.querySelectorAll("#printContainer img"),
+              img => img.complete && img.naturalWidth > 0
+            );
+          };
+        }
+      );
+
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const accessible = await printAndCapture(page);
+          expect(accessible.length)
+            .withContext(`In ${browserName}: print pages were rendered`)
+            .toBeGreaterThan(0);
+          expect(accessible.every(Boolean))
+            .withContext(`In ${browserName}: print images were accessible`)
+            .toBeTrue();
+        })
+      );
+    });
+
+    // A constructable stylesheet lets the viewer apply the print page size
+    // under viewer.html's Content Security Policy.
+    it("applies the print @page rule under CSP", async () => {
+      pages = await loadPrintTest(
+        "basicapi.pdf",
+        ".textLayer .endOfContent",
+        () => {
+          window._capturePrint = () =>
+            document.adoptedStyleSheets.some(sheet =>
+              Array.from(sheet.cssRules).some(rule =>
+                rule.cssText.includes("@page")
+              )
+            );
+        }
+      );
+
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          expect(await printAndCapture(page))
+            .withContext(`In ${browserName}`)
+            .toBeTrue();
+        })
+      );
+    });
+  });
+
+  describe("Open a new PDF via the file input", () => {
+    let pages;
+
+    beforeEach(async () => {
+      pages = await loadAndWait("tracemonkey.pdf", ".textLayer .endOfContent");
+    });
+
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    // The "Open" input wraps the chosen file in a blob URL,
+    // which the worker then fetches. `connect-src` in the production CSP must
+    // therefore allow `blob:` — see web/viewer.html.
+    it("must load a PDF picked through the file input (blob URL)", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const fileInput = await page.$("#fileInput");
+          await fileInput.uploadFile(
+            path.join(__dirname, "../pdfs/basicapi.pdf")
+          );
+
+          await page.waitForFunction(
+            () => window.PDFViewerApplication.pdfDocument?.numPages === 3
+          );
+        })
+      );
+    });
+  });
+
+  describe("Editing stays disabled after opening another PDF (issue 21899)", () => {
+    let pages;
+
+    beforeEach(async () => {
+      pages = await loadAndWait(
+        "tracemonkey.pdf",
+        ".textLayer .endOfContent",
+        undefined,
+        undefined,
+        { annotationEditorMode: -1 }
+      );
+    });
+
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    it("must not enable editing for the new document", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const isEditingDisabled = () =>
+            window.PDFViewerApplication.pdfViewer.annotationEditorMode === -1;
+
+          expect(await page.evaluate(isEditingDisabled))
+            .withContext(`In ${browserName}`)
+            .toBeTrue();
+
+          // Editor manager creation, if enabled, precedes "pagesinit".
+          const handle = await createPromise(page, resolve => {
+            window.PDFViewerApplication.eventBus.on("pagesinit", resolve, {
+              once: true,
+            });
+          });
+          const fileInput = await page.$("#fileInput");
+          await fileInput.uploadFile(
+            path.join(__dirname, "../pdfs/basicapi.pdf")
+          );
+          await awaitPromise(handle);
+
+          expect(await page.evaluate(isEditingDisabled))
+            .withContext(`In ${browserName}`)
+            .toBeTrue();
+        })
+      );
+    });
+  });
+
+  describe("Preferences", () => {
+    describe('handles "updatedPreference" event correctly', () => {
+      let pages;
+
+      beforeEach(async () => {
+        pages = await loadAndWait("empty.pdf", ".textLayer .endOfContent");
+      });
+
+      afterEach(async () => {
+        await closePages(pages);
+      });
+
+      async function getToolbarState(page) {
+        return page.evaluate(() => ({
+          density: document
+            .getElementsByTagName("html")[0]
+            .getAttribute("data-toolbar-density"),
+          height: document.getElementById("toolbarContainer").clientHeight,
+        }));
+      }
+
+      it("changes the toolbar height", async () => {
+        await Promise.all(
+          pages.map(async ([browserName, page]) => {
+            const initial = await getToolbarState(page);
+            expect(initial.density).toEqual("normal");
+            expect(initial.height).toEqual(32);
+
+            // Update the preference to change the toolbar height.
+            await page.evaluate(() => {
+              const event = new CustomEvent("updatedPreference", {
+                bubbles: true,
+                cancelable: true,
+                detail: { name: "toolbarDensity", value: 2 },
+              });
+              window.dispatchEvent(event);
+            });
+            await page.waitForFunction(
+              `document.getElementsByTagName("html")[0].getAttribute("data-toolbar-density") !== "normal"`
+            );
+
+            const changed = await getToolbarState(page);
+            expect(changed.density).toEqual("touch");
+            expect(changed.height).toEqual(44);
+          })
+        );
+      });
     });
   });
 });

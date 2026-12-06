@@ -73,12 +73,10 @@ class FreeTextEditor extends AnnotationEditor {
           proto.commitOrRemove,
           { bubbles: true },
         ],
+        [["ctrl+Enter", "mac+meta+Enter"], proto.commitOrRemove],
+        [["Escape"], proto.commitOrRemove],
         [
-          ["ctrl+Enter", "mac+meta+Enter", "Escape", "mac+Escape"],
-          proto.commitOrRemove,
-        ],
-        [
-          ["ArrowLeft", "mac+ArrowLeft"],
+          ["ArrowLeft"],
           proto._translateEmpty,
           { args: [-small, 0], checker: arrowChecker },
         ],
@@ -88,7 +86,7 @@ class FreeTextEditor extends AnnotationEditor {
           { args: [-big, 0], checker: arrowChecker },
         ],
         [
-          ["ArrowRight", "mac+ArrowRight"],
+          ["ArrowRight"],
           proto._translateEmpty,
           { args: [small, 0], checker: arrowChecker },
         ],
@@ -98,7 +96,7 @@ class FreeTextEditor extends AnnotationEditor {
           { args: [big, 0], checker: arrowChecker },
         ],
         [
-          ["ArrowUp", "mac+ArrowUp"],
+          ["ArrowUp"],
           proto._translateEmpty,
           { args: [0, -small], checker: arrowChecker },
         ],
@@ -108,7 +106,7 @@ class FreeTextEditor extends AnnotationEditor {
           { args: [0, -big], checker: arrowChecker },
         ],
         [
-          ["ArrowDown", "mac+ArrowDown"],
+          ["ArrowDown"],
           proto._translateEmpty,
           { args: [0, small], checker: arrowChecker },
         ],
@@ -133,7 +131,7 @@ class FreeTextEditor extends AnnotationEditor {
       AnnotationEditor._defaultLineColor;
     this.#fontSize = params.fontSize || FreeTextEditor._defaultFontSize;
     if (!this.annotationElementId) {
-      this._uiManager.a11yAlert("pdfjs-editor-freetext-added-alert");
+      this._uiManager.a11yAlert(AnnotationEditor._l10nAlert.freetext);
     }
     this.canAddComment = false;
   }
@@ -759,8 +757,8 @@ class FreeTextEditor extends AnnotationEditor {
     }
   }
 
-  #serializeContent() {
-    return this.#content.replaceAll("\xa0", " ");
+  static #serializeContent(content) {
+    return content.replaceAll("\xa0", " ");
   }
 
   static #deserializeContent(content) {
@@ -802,7 +800,7 @@ class FreeTextEditor extends AnnotationEditor {
       } = data;
       // textContent is supposed to be an array of strings containing each line
       // of text. However, it can be null or empty.
-      if (!textContent || textContent.length === 0) {
+      if (!textContent?.length) {
         // Empty annotation.
         return null;
       }
@@ -810,7 +808,7 @@ class FreeTextEditor extends AnnotationEditor {
         annotationType: AnnotationEditorType.FREETEXT,
         color: Array.from(fontColor),
         fontSize,
-        value: textContent.join("\n"),
+        value: FreeTextEditor.#serializeContent(textContent.join("\n")),
         position: textPosition,
         pageIndex: pageNumber - 1,
         rect: rect.slice(0),
@@ -853,37 +851,42 @@ class FreeTextEditor extends AnnotationEditor {
     const serialized = Object.assign(super.serialize(isForCopying), {
       color,
       fontSize: this.#fontSize,
-      value: this.#serializeContent(),
+      value: FreeTextEditor.#serializeContent(this.#content),
     });
+    if (!isForCopying && this.annotationElementId) {
+      const {
+        value,
+        fontSize,
+        color: initialColor,
+        pageIndex,
+        rect,
+      } = this._initialData;
+      serialized.appearanceChanged =
+        serialized.value !== value ||
+        serialized.fontSize !== fontSize ||
+        color.some((c, i) => c !== initialColor[i]);
+      if (!serialized.appearanceChanged) {
+        if (
+          !this.hasEditedComment &&
+          !this._hasBeenMoved &&
+          serialized.pageIndex === pageIndex
+        ) {
+          return null;
+        }
+        // Keep the original appearance at its original size.
+        serialized.rect = this._getTranslatedRect(rect);
+      }
+    }
+
     this.addComment(serialized);
-
     if (isForCopying) {
-      // Don't add the id when copying because the pasted editor mustn't be
-      // linked to an existing annotation.
+      // Don't link the pasted editor to the existing annotation.
       serialized.isCopy = true;
-      return serialized;
+    } else {
+      serialized.id = this.annotationElementId;
     }
-
-    if (this.annotationElementId && !this.#hasElementChanged(serialized)) {
-      return null;
-    }
-
-    serialized.id = this.annotationElementId;
 
     return serialized;
-  }
-
-  #hasElementChanged(serialized) {
-    const { value, fontSize, color, pageIndex } = this._initialData;
-
-    return (
-      this.hasEditedComment ||
-      this._hasBeenMoved ||
-      serialized.value !== value ||
-      serialized.fontSize !== fontSize ||
-      serialized.color.some((c, i) => c !== color[i]) ||
-      serialized.pageIndex !== pageIndex
-    );
   }
 
   /** @inheritdoc */

@@ -13,24 +13,32 @@
  * limitations under the License.
  */
 
-/** @typedef {import("./display_utils").PageViewport} PageViewport */
+/** @typedef {import("./page_viewport").PageViewport} PageViewport */
 /** @typedef {import("./api").TextContent} TextContent */
+/** @typedef {import("./api").TextStyle} TextStyle */
 /** @typedef {import("./text_layer_images").TextLayerImages} TextLayerImages */
 
 import {
   AbortException,
+  createPromiseCapability,
   FeatureTest,
+  makeMap,
+  noopFn,
   shadow,
   Util,
   warn,
 } from "../shared/util.js";
-import { OutputScale, setLayerDimensions } from "./display_utils.js";
+import { FontLoader } from "./font_loader.js";
+import { OutputScale } from "./output_scale.js";
+import { setLayerDimensions } from "./dom_utils.js";
+import { yieldToEventLoop } from "./display_utils.js";
 
 /**
- * @typedef {Object} TextLayerParameters
+ * @typedef {object} TextLayerParameters
  * @property {ReadableStream | TextContent} textContentSource - Text content to
  *   render, i.e. the value returned by the page's `streamTextContent` or
- *   `getTextContent` method.
+ *   `getTextContent` method. Pass `{ includeTextLayerFonts: true }` to them
+ *   for the text to match the PDF glyphs.
  * @property {HTMLElement} container - The DOM node that will contain the text
  *   runs.
  * @property {PageViewport} viewport - The target viewport to properly layout
@@ -40,34 +48,48 @@ import { OutputScale, setLayerDimensions } from "./display_utils.js";
  */
 
 /**
- * @typedef {Object} TextLayerUpdateParameters
+ * @typedef {object} TextLayerUpdateParameters
  * @property {PageViewport} viewport - The target viewport to properly layout
  *   the text runs.
- * @property {function} [onBefore] - Callback invoked before the textLayer is
- *   updated in the DOM.
  */
 
 const MAX_TEXT_DIVS_TO_RENDER = 100000;
+// The time spent processing the text items before yielding to the event loop.
+const PROCESSING_TIME = 15; // ms
+// The number of text items processed before checking the processing time.
+const PROCESSING_STEPS = 10;
 const DEFAULT_FONT_SIZE = 30;
+const SPACING_PROPERTIES = ["letterSpacing", "wordSpacing"];
+
+// Used in the `#appendText` method.
+const TX = new Float32Array(6);
 
 class TextLayer {
-  #capability = Promise.withResolvers();
+  #capability = createPromiseCapability();
 
   #container = null;
+
+  #ctx = null;
 
   #disableProcessItems = false;
 
   #fontInspectorEnabled = !!globalThis.FontInspector?.enabled;
 
+  #fonts = new Map();
+
   #imagesHandler = null;
 
   #lang = null;
 
-  #layoutTextParams = null;
+  #hasTextLayerFonts = false;
+
+  #ownerDocument;
 
   #pageHeight = 0;
 
   #pageWidth = 0;
+
+  #pixelRatio = OutputScale.pixelRatio;
 
   #reader = null;
 
@@ -85,15 +107,14 @@ class TextLayer {
 
   #textDivs = [];
 
-  #textDivProperties = new WeakMap();
-
   #transform = null;
-
-  static #ascentCache = new Map();
 
   static #canvasContexts = new Map();
 
   static #canvasCtxFonts = new WeakMap();
+
+  // Text layers in the same document share fonts by name.
+  static #fontCache = new WeakMap();
 
   static #minFontSize = null;
 
@@ -119,23 +140,25 @@ class TextLayer {
       throw new Error('No "textContentSource" parameter specified.');
     }
     this.#container = this.#rootContainer = container;
+    this.#ownerDocument = container.ownerDocument || globalThis.document;
 
     this.#imagesHandler = images;
 
-    this.#scale = viewport.scale * OutputScale.pixelRatio;
+    this.#scale = viewport.scale * viewport.userUnit;
     this.#rotation = viewport.rotation;
-    this.#layoutTextParams = {
-      div: null,
-      properties: null,
-      ctx: null,
-    };
     const { pageWidth, pageHeight, pageX, pageY } = viewport.rawDims;
-    this.#transform = [1, 0, 0, -1, -pageX, pageY + pageHeight];
+    this.#transform = new Float32Array([
+      1,
+      0,
+      0,
+      -1,
+      -pageX,
+      pageY + pageHeight,
+    ]);
     this.#pageWidth = pageWidth;
     this.#pageHeight = pageHeight;
 
     TextLayer.#ensureMinFontSizeComputed();
-    container.style.setProperty("--min-font-size", TextLayer.#minFontSize);
 
     setLayerDimensions(container, viewport);
 
@@ -143,12 +166,10 @@ class TextLayer {
     this.#capability.promise
       .finally(() => {
         TextLayer.#pendingTextLayers.delete(this);
-        this.#layoutTextParams = null;
+        this.#ctx = null;
         this.#styleCache = null;
       })
-      .catch(() => {
-        // Avoid "Uncaught promise" messages in the console.
-      });
+      .catch(noopFn);
 
     if (typeof PDFJSDev === "undefined" || PDFJSDev.test("TESTING")) {
       // For testing purposes.
@@ -187,26 +208,48 @@ class TextLayer {
    * Render the textLayer.
    * @returns {Promise}
    */
-  render() {
+  async render() {
     if (this.#imagesHandler) {
       this.#container.append(this.#imagesHandler.render());
     }
 
-    const pump = () => {
-      this.#reader.read().then(({ value, done }) => {
+    this.#reader = this.#textContentSource.getReader();
+    TextLayer.#pendingTextLayers.add(this);
+
+    try {
+      while (this.#reader) {
+        const { value, done } = await this.#reader.read();
+        if (!this.#reader) {
+          break; // Cancelled.
+        }
         if (done) {
           this.#capability.resolve();
-          return;
+          break;
         }
         this.#lang ??= value.lang;
         Object.assign(this.#styleCache, value.styles);
-        this.#processItems(value.items);
-        pump();
-      }, this.#capability.reject);
-    };
-    this.#reader = this.#textContentSource.getReader();
-    TextLayer.#pendingTextLayers.add(this);
-    pump();
+        const fontsPromise = this.#loadFonts(value.styles);
+        if (fontsPromise) {
+          // Cancellation should also interrupt the wait for fonts.
+          await Promise.race([fontsPromise, this.#capability.promise]);
+          if (!this.#reader) {
+            break;
+          }
+          if (
+            !this.#hasTextLayerFonts &&
+            this.#fonts
+              .values()
+              .some(({ fontFace }) => fontFace.status === "loaded")
+          ) {
+            this.#hasTextLayerFonts = true;
+            this.#rootContainer.classList.add("textLayerFonts");
+          }
+        }
+        await this.#processItems(value.items);
+      }
+    } catch (reason) {
+      this.#capability.reject(reason);
+    }
 
     return this.#capability.promise;
   }
@@ -216,45 +259,75 @@ class TextLayer {
    * @param {TextLayerUpdateParameters} options
    * @returns {undefined}
    */
-  update({ viewport, onBefore = null }) {
-    const scale = viewport.scale * OutputScale.pixelRatio;
+  update({ viewport }) {
     const rotation = viewport.rotation;
 
     if (rotation !== this.#rotation) {
-      onBefore?.();
       this.#rotation = rotation;
       setLayerDimensions(this.#rootContainer, { rotation });
     }
-
-    if (scale !== this.#scale) {
-      onBefore?.();
-      this.#scale = scale;
-      const params = {
-        div: null,
-        properties: null,
-        ctx: TextLayer.#getCtx(this.#lang),
-      };
-      for (const div of this.#textDivs) {
-        params.properties = this.#textDivProperties.get(div);
-        params.div = div;
-        this.#layout(params);
-      }
-    }
+    this.#scale = viewport.scale * viewport.userUnit;
+    this.#pixelRatio = OutputScale.pixelRatio;
   }
 
   /**
-   * Cancel rendering of the textLayer.
+   * Cancel rendering of the textLayer, and release its fonts.
    * @returns {undefined}
    */
   cancel() {
     const abortEx = new AbortException("TextLayer task cancelled.");
 
-    this.#reader?.cancel(abortEx).catch(() => {
-      // Avoid "Uncaught promise" messages in the console.
-    });
+    this.#reader?.cancel(abortEx).catch(noopFn);
     this.#reader = null;
 
     this.#capability.reject(abortEx);
+
+    const fontSet = this.#ownerDocument.fonts;
+    const fontCache = TextLayer.#fontCache.get(fontSet);
+    for (const [name, font] of this.#fonts) {
+      if (--font.count === 0) {
+        fontSet.delete(font.fontFace);
+        fontCache.delete(name);
+      }
+    }
+    this.#fonts.clear();
+    this.#rootContainer.classList.remove("textLayerFonts");
+  }
+
+  /**
+   * @param {Record<string, TextStyle>} styles
+   * @returns {Promise|null} Resolved when the fonts are loaded, or failed to.
+   */
+  #loadFonts(styles) {
+    const fontSet = this.#ownerDocument.fonts;
+    if (!fontSet || typeof FontFace === "undefined") {
+      return null;
+    }
+    const promises = [];
+    let fontCache;
+    for (const { textLayerFont } of Object.values(styles)) {
+      if (!textLayerFont || this.#fonts.has(textLayerFont.name)) {
+        continue;
+      }
+      fontCache ??= TextLayer.#fontCache.getOrInsertComputed(fontSet, makeMap);
+      const { name, data } = textLayerFont;
+      const font = fontCache.getOrInsertComputed(name, () => {
+        const fontFace = new FontFace(name, data);
+        return {
+          fontFace,
+          count: 0,
+          promise: FontLoader.loadBinaryFontFace(fontSet, fontFace).catch(
+            reason => {
+              warn(`Cannot load the text layer font "${name}": "${reason}".`);
+            }
+          ),
+        };
+      });
+      this.#fonts.set(name, font);
+      font.count++;
+      promises.push(font.promise);
+    }
+    return promises.length ? Promise.all(promises) : null;
   }
 
   /**
@@ -267,27 +340,34 @@ class TextLayer {
   }
 
   /**
-   * @type {Array<string>} Strings that correspond to the `str` property of
-   *   the text items of the textContent input.
+   * @type {Array<string>} Strings rendered for the text items of the
+   *   textContent input.
    *   This is output and will initially be set to an empty array
    */
   get textContentItemsStr() {
     return this.#textContentItemsStr;
   }
 
-  #processItems(items) {
+  async #processItems(items) {
     if (this.#disableProcessItems) {
       return;
     }
-    this.#layoutTextParams.ctx ??= TextLayer.#getCtx(this.#lang);
-
-    const textDivs = this.#textDivs,
-      textContentItemsStr = this.#textContentItemsStr;
-
+    let endTime = Date.now() + PROCESSING_TIME;
+    let steps = 0;
     for (const item of items) {
+      if (++steps > PROCESSING_STEPS) {
+        steps = 0;
+        if (Date.now() > endTime) {
+          await yieldToEventLoop();
+          if (!this.#reader) {
+            return; // Cancelled.
+          }
+          endTime = Date.now() + PROCESSING_TIME;
+        }
+      }
       // No point in rendering many divs as it would make the browser
       // unusable even after the divs are rendered.
-      if (textDivs.length > MAX_TEXT_DIVS_TO_RENDER) {
+      if (this.#textDivs.length > MAX_TEXT_DIVS_TO_RENDER) {
         warn("Ignoring additional textDivs for performance reasons.");
 
         this.#disableProcessItems = true; // Avoid multiple warnings for one page.
@@ -300,10 +380,10 @@ class TextLayer {
           item.type === "beginMarkedContent"
         ) {
           const parent = this.#container;
-          this.#container = document.createElement("span");
+          this.#container = this.#ownerDocument.createElement("span");
           this.#container.classList.add("markedContent");
           if (item.id) {
-            this.#container.setAttribute("id", `${item.id}`);
+            this.#container.setAttribute("id", item.id);
           }
           if (item.tag === "Artifact") {
             this.#container.ariaHidden = true;
@@ -314,132 +394,193 @@ class TextLayer {
         }
         continue;
       }
-      textContentItemsStr.push(item.str);
       this.#appendText(item);
     }
   }
 
   #appendText(geom) {
-    // Initialize all used properties to keep the caches monomorphic.
-    const textDiv = document.createElement("span");
-    const textDivProperties = {
-      angle: 0,
-      canvasWidth: 0,
-      hasText: geom.str !== "",
-      hasEOL: geom.hasEOL,
-      fontSize: 0,
-    };
+    const textDiv = this.#ownerDocument.createElement("span");
     this.#textDivs.push(textDiv);
 
-    const tx = Util.transform(this.#transform, geom.transform);
-    let angle = Math.atan2(tx[1], tx[0]);
-    const style = this.#styleCache[geom.fontName];
-    if (style.vertical) {
-      angle += Math.PI / 2;
-    }
-
-    let fontFamily =
-      (this.#fontInspectorEnabled && style.fontSubstitution) ||
-      style.fontFamily;
-
-    // Workaround for bug 1922063.
-    fontFamily = TextLayer.fontFamilyMap.get(fontFamily) || fontFamily;
-    const fontHeight = Math.hypot(tx[2], tx[3]);
-    const fontAscent =
-      fontHeight * TextLayer.#getAscent(fontFamily, style, this.#lang);
-
-    let left, top;
-    if (angle === 0) {
-      left = tx[4];
-      top = tx[5] - fontAscent;
+    const { str: extractedText, fontName } = geom;
+    const style = this.#styleCache[fontName];
+    const { textLayerFont, vertical } = style;
+    let fontFamily,
+      ascent,
+      advanceScale = 1;
+    const hasTextLayerFont =
+      textLayerFont &&
+      this.#fonts.get(textLayerFont.name)?.fontFace.status === "loaded";
+    if (hasTextLayerFont) {
+      fontFamily = textLayerFont.name;
+      ascent = textLayerFont.ascent;
+      advanceScale = textLayerFont.advanceScale;
     } else {
-      left = tx[4] + fontAscent * Math.sin(angle);
-      top = tx[5] - fontAscent * Math.cos(angle);
+      fontFamily =
+        (this.#fontInspectorEnabled && style.fontSubstitution) ||
+        style.fontFamily;
+      // Workaround for bug 1922063.
+      fontFamily = TextLayer.fontFamilyMap.get(fontFamily) || fontFamily;
     }
+    Util.transform(this.#transform, geom.transform, TX);
+    const baselineLength = Math.hypot(TX[0], TX[1]);
+    // The vertical spans are columns of sideways glyphs, which use the
+    // horizontal metrics of the generated font, i.e. the PDF advances.
+    const nativeColumn = vertical && hasTextLayerFont && baselineLength > 0;
+    const useGlyphSpacing =
+      (vertical ? nativeColumn : hasTextLayerFont) &&
+      geom.letterSpacing !== undefined;
+    const fontHeight = nativeColumn ? baselineLength : Math.hypot(TX[2], TX[3]);
+    const baselineX = baselineLength ? TX[0] / baselineLength : 1;
+    const baselineY = baselineLength ? TX[1] / baselineLength : 0;
+    const rotate = vertical && !nativeColumn;
+    const a = rotate ? -baselineY : baselineX;
+    const b = rotate ? baselineX : baselineY;
+    let c = -b,
+      d = a;
+    // Horizontal spans use the second axis when it gives a non-mirrored basis.
+    if (nativeColumn || (!vertical && TX[0] * TX[3] < TX[1] * TX[2])) {
+      c = -TX[2] / fontHeight;
+      d = -TX[3] / fontHeight;
+    }
+
+    const fontAscent =
+      fontHeight *
+      (ascent ?? TextLayer.#getAscent(fontFamily, style, this.#getCtx()));
+
+    const left = TX[4] - fontAscent * (nativeColumn ? a : c);
+    const top = TX[5] - fontAscent * (nativeColumn ? b : d);
 
     const divStyle = textDiv.style;
-    // Setting the style properties individually, rather than all at once,
-    // should be OK since the `textDiv` isn't appended to the document yet.
-    divStyle.left = `${((100 * left) / this.#pageWidth).toFixed(2)}%`;
-    divStyle.top = `${((100 * top) / this.#pageHeight).toFixed(2)}%`;
-    divStyle.setProperty("--font-height", `${fontHeight.toFixed(2)}px`);
+    // Percentages align span origins with the rounded canvas box.
+    divStyle.left = `${((100 * left) / this.#pageWidth).toFixed(3)}%`;
+    divStyle.top = `${((100 * top) / this.#pageHeight).toFixed(3)}%`;
+    // Keep the relative precision of small fitted spans.
+    const fontSize =
+      useGlyphSpacing || nativeColumn
+        ? Number(fontHeight.toPrecision(5))
+        : Math.round(fontHeight * 100) / 100;
+    // Increase the CSS font size to compensate for the browser minimum and
+    // undo the multiplier in the span transform.
+    const fontSizeScale = TextLayer.#minFontSize;
+    divStyle.fontSize = `${fontSize * fontSizeScale}px`;
     divStyle.fontFamily = fontFamily;
-
-    textDivProperties.fontSize = fontHeight;
+    if (hasTextLayerFont && geom.textLayerLigature) {
+      divStyle.fontFeatureSettings = `"${geom.textLayerLigature}"`;
+    }
+    if (useGlyphSpacing) {
+      // Round in page units before compensating for the font advance scale.
+      const spacingScale = fontSizeScale / (1000 * advanceScale);
+      for (const property of SPACING_PROPERTIES) {
+        const spacing = Math.round((geom[property] ?? 0) * fontSize * 1000);
+        if (spacing) {
+          divStyle[property] = `${spacing * spacingScale}px`;
+        }
+      }
+    }
 
     // Keeps screen readers from pausing on every new text span.
     textDiv.setAttribute("role", "presentation");
 
-    textDiv.textContent = geom.str;
-    // geom.dir may be 'ttb' for vertical texts.
-    textDiv.dir = geom.dir;
+    // Find uses the rendered string to restore highlighting. Each substituted
+    // space is one code unit, so offsets still match the extracted text.
+    const str = useGlyphSpacing
+      ? (geom.textLayerStr ?? extractedText)
+      : extractedText;
+    this.#textContentItemsStr.push(str);
+    textDiv.textContent = str;
+    if (nativeColumn) {
+      textDiv.setAttribute("data-vertical", "");
+    }
+    textDiv.dir = nativeColumn ? "ltr" : geom.dir;
 
     // `fontName` is only used by the FontInspector, and we only use `dataset`
     // here to make the font name available in the debugger.
     if (this.#fontInspectorEnabled) {
-      textDiv.dataset.fontName =
-        style.fontSubstitutionLoadedName || geom.fontName;
+      textDiv.dataset.fontName = style.fontSubstitutionLoadedName || fontName;
     }
-    if (angle !== 0) {
-      textDivProperties.angle = angle * (180 / Math.PI);
-    }
-    // We don't bother scaling single-char text divs, because it has very
-    // little effect on text highlighting. This makes scrolling on docs with
-    // lots of such divs a lot faster.
-    let shouldScaleText = false;
-    if (geom.str.length > 1) {
-      shouldScaleText = true;
-    } else if (geom.str !== " " && geom.transform[0] !== geom.transform[3]) {
-      const absScaleX = Math.abs(geom.transform[0]),
-        absScaleY = Math.abs(geom.transform[3]);
-      // When the horizontal/vertical scaling differs significantly, also scale
-      // even single-char text to improve highlighting (fixes issue11713.pdf).
-      if (
-        absScaleX !== absScaleY &&
-        Math.max(absScaleX, absScaleY) / Math.min(absScaleX, absScaleY) > 1.5
+    if (str) {
+      // Different PDF glyphs can map to one character in the generated font
+      // and share a single advance.
+      // Also fit single non-space glyphs when horizontal and vertical scaling
+      // differ significantly, to improve highlighting (see issue11713.pdf).
+      let inlineScale = 1;
+      if (useGlyphSpacing) {
+        if (fontHeight > 0) {
+          inlineScale = (baselineLength / fontHeight) * advanceScale;
+        }
+      } else if (
+        nativeColumn ||
+        str.length > 1 ||
+        (str === " "
+          ? advanceScale !== 1
+          : hasTextLayerFont ||
+            Math.max(baselineLength, fontHeight) >
+              1.5 * Math.min(baselineLength, fontHeight))
       ) {
-        shouldScaleText = true;
+        const axisScale = nativeColumn ? Math.hypot(c, d) : 1;
+        if (axisScale) {
+          // Measure the target in the span's own coordinate system.
+          const extent = vertical ? geom.height : geom.width;
+          inlineScale = this.#getWidthScale(
+            str,
+            fontFamily,
+            fontSize,
+            extent / axisScale,
+            hasTextLayerFont ? (geom.textLayerAdvance ?? 0) / advanceScale : 0
+          );
+        }
       }
-    }
-    if (shouldScaleText) {
-      textDivProperties.canvasWidth = style.vertical ? geom.height : geom.width;
-    }
-    this.#textDivProperties.set(textDiv, textDivProperties);
-
-    // Finally, layout and append the text to the DOM.
-    this.#layoutTextParams.div = textDiv;
-    this.#layoutTextParams.properties = textDivProperties;
-    this.#layout(this.#layoutTextParams);
-
-    if (textDivProperties.hasText) {
+      if (
+        a !== 1 ||
+        b !== 0 ||
+        c !== 0 ||
+        d !== 1 ||
+        inlineScale !== 1 ||
+        fontSizeScale !== 1
+      ) {
+        const inline = inlineScale / fontSizeScale;
+        const block = 1 / fontSizeScale;
+        const sx = nativeColumn ? block : inline;
+        const sy = nativeColumn ? inline : block;
+        divStyle.transform = `matrix(${a * sx},${b * sx},${c * sy},${d * sy},0,0)`;
+      }
       this.#container.append(textDiv);
     }
-    if (textDivProperties.hasEOL) {
-      const br = document.createElement("br");
+    if (geom.hasEOL) {
+      const br = this.#ownerDocument.createElement("br");
       br.setAttribute("role", "presentation");
       this.#container.append(br);
     }
   }
 
-  #layout(params) {
-    const { div, properties, ctx } = params;
-    const { style } = div;
+  #getWidthScale(text, fontFamily, fontSize, targetWidth, fontAdvance) {
+    if (targetWidth === 0) {
+      return fontAdvance > 0 ? 0 : 1;
+    }
+    if (fontSize === 0) {
+      return 1;
+    }
 
-    if (properties.canvasWidth !== 0 && properties.hasText) {
-      const { fontFamily } = style;
-      const { canvasWidth, fontSize } = properties;
-
-      TextLayer.#ensureCtxFont(ctx, fontSize * this.#scale, fontFamily);
-      // Only measure the width for multi-char text divs, see `appendText`.
-      const { width } = ctx.measureText(div.textContent);
-
-      if (width > 0) {
-        style.setProperty("--scale-x", (canvasWidth * this.#scale) / width);
+    let width = fontAdvance * fontSize;
+    if (!width) {
+      // Firefox quantizes canvas font sizes in CSS pixels.
+      const measuredSize =
+        TextLayer.#quantizeFontSize(fontSize * this.#scale) * this.#pixelRatio;
+      const ctx = this.#getCtx();
+      // Text layers sharing this canvas can use different kerning modes.
+      const kerning = this.#hasTextLayerFonts ? "normal" : "auto";
+      if (ctx.fontKerning !== kerning) {
+        ctx.fontKerning = kerning;
       }
+      TextLayer.#ensureCtxFont(ctx, measuredSize, fontFamily);
+      width = (ctx.measureText(text).width * fontSize) / measuredSize;
     }
-    if (properties.angle !== 0) {
-      style.setProperty("--rotate", `${properties.angle}deg`);
-    }
+
+    // The endpoint tolerance is an absolute distance in page units.
+    return width > 0 && Math.abs(targetWidth - width) > 0.01
+      ? targetWidth / width
+      : 1;
   }
 
   /**
@@ -450,16 +591,25 @@ class TextLayer {
     if (this.#pendingTextLayers.size > 0) {
       return;
     }
-    this.#ascentCache.clear();
-
-    for (const { canvas } of this.#canvasContexts.values()) {
-      canvas.remove();
+    for (const contexts of this.#canvasContexts.values()) {
+      for (const { canvas } of contexts.values()) {
+        canvas.remove();
+      }
     }
     this.#canvasContexts.clear();
   }
 
-  static #getCtx(lang = null) {
-    let ctx = this.#canvasContexts.get((lang ||= ""));
+  #getCtx() {
+    if (this.#ctx) {
+      return this.#ctx;
+    }
+    const ownerDocument = this.#ownerDocument;
+    const lang = this.#lang || "";
+    const contexts = TextLayer.#canvasContexts.getOrInsertComputed(
+      ownerDocument,
+      makeMap
+    );
+    let ctx = contexts.get(lang);
     if (!ctx) {
       // We don't use an OffscreenCanvas here because we use serif/sans serif
       // fonts with it and they depends on the locale.
@@ -471,20 +621,35 @@ class TextLayer {
       // Ideally, we should use in the text layer the fonts we've in the pdf (or
       // their replacements when they aren't embedded) and then we can use an
       // OffscreenCanvas.
-      const canvas = document.createElement("canvas");
-      canvas.className = "hiddenCanvasElement";
+      const canvas = ownerDocument.createElement("canvas");
+      canvas.style.cssText =
+        "position:absolute;top:0;left:0;width:0;height:0;display:none;" +
+        "letter-spacing:normal;word-spacing:normal";
       canvas.lang = lang;
-      document.body.append(canvas);
+      ownerDocument.body.append(canvas);
       ctx = canvas.getContext("2d", {
         alpha: false,
         willReadFrequently: true,
       });
-      this.#canvasContexts.set(lang, ctx);
+      contexts.set(lang, ctx);
 
       // Also, initialize state for the `#ensureCtxFont` method.
-      this.#canvasCtxFonts.set(ctx, { size: 0, family: "" });
+      // Resizing the canvas resets ctx.font but leaves this cache stale.
+      TextLayer.#canvasCtxFonts.set(ctx, {
+        size: 0,
+        family: "",
+        ascents: new Map(),
+      });
     }
-    return ctx;
+    return (this.#ctx = ctx);
+  }
+
+  // Match Firefox's 7-bit `QuantizeFontSize` implementation:
+  // https://searchfox.org/firefox-main/rev/04b29f9c2d2dbf5639c3f45ea812bb4c21dc81c6/dom/canvas/CanvasRenderingContext2D.cpp#4205-4215
+  static #quantizeFontSize(size) {
+    size = Math.fround(size);
+    const d = Math.fround(size * ((1 << 17) + 1));
+    return Math.fround(d - Math.fround(d - size));
   }
 
   static #ensureCtxFont(ctx, size, family) {
@@ -518,21 +683,18 @@ class TextLayer {
     div.remove();
   }
 
-  static #getAscent(fontFamily, style, lang) {
-    const cachedAscent = this.#ascentCache.get(fontFamily);
+  static #getAscent(fontFamily, style, ctx) {
+    const { ascents } = this.#canvasCtxFonts.get(ctx);
+    const cachedAscent = ascents.get(fontFamily);
     if (cachedAscent) {
       return cachedAscent;
     }
-    const ctx = this.#getCtx(lang);
-
-    ctx.canvas.width = ctx.canvas.height = DEFAULT_FONT_SIZE;
     this.#ensureCtxFont(ctx, DEFAULT_FONT_SIZE, fontFamily);
     const metrics = ctx.measureText("");
 
     const ascent = metrics.fontBoundingBoxAscent;
     const descent = Math.abs(metrics.fontBoundingBoxDescent);
 
-    ctx.canvas.width = ctx.canvas.height = 0;
     let ratio = 0.8; // DEFAULT_FONT_ASCENT
 
     if (ascent) {
@@ -554,9 +716,9 @@ class TextLayer {
       }
     }
 
-    this.#ascentCache.set(fontFamily, ratio);
+    ascents.set(fontFamily, ratio);
     return ratio;
   }
 }
 
-export { TextLayer };
+export { DEFAULT_FONT_SIZE, TextLayer };

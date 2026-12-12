@@ -13,104 +13,130 @@
  * limitations under the License.
  */
 
-import { buildGetDocumentParams } from "./test_utils.js";
+import { AbortException, isNodeJS } from "../../src/shared/util.js";
+import {
+  buildGetDocumentParams,
+  buildTextPdf,
+  buildToUnicodeTextPdf,
+  buildVerticalTextPdf,
+  CMAP_URL,
+} from "./test_utils.js";
+import { DEFAULT_FONT_SIZE, TextLayer } from "../../src/display/text_layer.js";
+import { buildTextLayerFont } from "../../src/core/text_layer_font.js";
+import { EventBus } from "../../web/event_utils.js";
 import { getDocument } from "../../src/display/api.js";
-import { isNodeJS } from "../../src/shared/util.js";
-import { TextLayer } from "../../src/display/text_layer.js";
+import { OutputScale } from "../../src/display/output_scale.js";
+import { PageViewport } from "../../src/display/page_viewport.js";
+import { TextHighlighter } from "../../web/text_highlighter.js";
+import { yieldToEventLoop } from "../../src/display/display_utils.js";
+
+function getTextLayout({ textDivs }) {
+  return textDivs.map(({ style: { fontSize, transform } }) => ({
+    fontSize,
+    transform,
+  }));
+}
+
+function getTextMatrix({ style }) {
+  return new DOMMatrix(style.transform || undefined);
+}
+
+function createTextLayerContainer() {
+  const container = document.createElement("div");
+  container.className = "textLayer";
+  container.style.setProperty("--total-scale-factor", "1");
+  container.style.setProperty("--scale-round-x", "1px");
+  container.style.setProperty("--scale-round-y", "1px");
+  document.body.append(container);
+  return container;
+}
+
+function createViewport({ scale = 1, userUnit = 1 } = {}) {
+  return new PageViewport({
+    viewBox: [0, 0, 800, 800],
+    userUnit,
+    scale,
+    rotation: 0,
+  });
+}
+
+function createSyntheticTextLayer(
+  items,
+  {
+    viewport = createViewport(),
+    container = document.createElement("div"),
+    style,
+  } = {}
+) {
+  return new TextLayer({
+    textContentSource: {
+      items: items.map(item => ({
+        str: "A",
+        dir: "ltr",
+        hasEOL: false,
+        fontName: "f1",
+        ...item,
+      })),
+      styles: { f1: { fontFamily: "sans-serif", vertical: false, ...style } },
+      lang: "en",
+    },
+    container,
+    viewport,
+  });
+}
 
 describe("textLayer", function () {
-  it("creates textLayer from ReadableStream", async function () {
+  const textLayerOptions = { includeTextLayerFonts: true };
+
+  const basicApiText = [
+    "Table Of Content",
+    "Chapter 1 ",
+    ".......................................................... ",
+    "2",
+    "Paragraph 1.1 ",
+    "...................................................... ",
+    "3",
+    "page 1 / 3",
+  ];
+
+  beforeEach(function () {
     if (isNodeJS) {
       pending("document.createElement is not supported in Node.js.");
     }
+  });
+
+  async function expectBasicApiText(createSource) {
     const loadingTask = getDocument(buildGetDocumentParams("basicapi.pdf"));
-    const pdfDocument = await loadingTask.promise;
-    const page = await pdfDocument.getPage(1);
+    let textLayer;
+    try {
+      const page = await (await loadingTask.promise).getPage(1);
+      textLayer = new TextLayer({
+        textContentSource: await createSource(page),
+        container: document.createElement("div"),
+        viewport: page.getViewport({ scale: 1 }),
+      });
+      await textLayer.render();
+      expect(
+        textLayer.textContentItemsStr.map(str => str.replaceAll(/\s/gu, " "))
+      ).toEqual(basicApiText);
+    } finally {
+      textLayer?.cancel();
+      await loadingTask.destroy();
+    }
+  }
 
-    const textLayer = new TextLayer({
-      textContentSource: page.streamTextContent(),
-      container: document.createElement("div"),
-      viewport: page.getViewport({ scale: 1 }),
-    });
-    await textLayer.render();
-
-    expect(textLayer.textContentItemsStr).toEqual([
-      "Table Of Content",
-      "",
-      "Chapter 1",
-      " ",
-      "..........................................................",
-      " ",
-      "2",
-      "",
-      "Paragraph 1.1",
-      " ",
-      "......................................................",
-      " ",
-      "3",
-      "",
-      "page 1 / 3",
-    ]);
-
-    await loadingTask.destroy();
+  it("creates textLayer from ReadableStream", async function () {
+    await expectBasicApiText(page => page.streamTextContent(textLayerOptions));
   });
 
   it("creates textLayer from TextContent", async function () {
-    if (isNodeJS) {
-      pending("document.createElement is not supported in Node.js.");
-    }
-    const loadingTask = getDocument(buildGetDocumentParams("basicapi.pdf"));
-    const pdfDocument = await loadingTask.promise;
-    const page = await pdfDocument.getPage(1);
-
-    const textLayer = new TextLayer({
-      textContentSource: await page.getTextContent(),
-      container: document.createElement("div"),
-      viewport: page.getViewport({ scale: 1 }),
-    });
-    await textLayer.render();
-
-    expect(textLayer.textContentItemsStr).toEqual([
-      "Table Of Content",
-      "",
-      "Chapter 1",
-      " ",
-      "..........................................................",
-      " ",
-      "2",
-      "",
-      "Paragraph 1.1",
-      " ",
-      "......................................................",
-      " ",
-      "3",
-      "",
-      "page 1 / 3",
-    ]);
-
-    await loadingTask.destroy();
+    await expectBasicApiText(page => page.getTextContent(textLayerOptions));
   });
 
   it("creates textLayers in parallel, from ReadableStream", async function () {
-    if (isNodeJS) {
-      pending("document.createElement is not supported in Node.js.");
-    }
     if (typeof ReadableStream.from !== "function") {
       pending("ReadableStream.from is not supported.");
     }
-    const getTransform = container => {
-      const transform = [];
-
-      for (const { style } of container.childNodes) {
-        transform.push({
-          fontHeight: style.getPropertyValue("--font-height"),
-          scaleX: style.getPropertyValue("--scale-x"),
-          rotate: style.getPropertyValue("--rotate"),
-        });
-      }
-      return transform;
-    };
-
     const loadingTask = getDocument(buildGetDocumentParams("basicapi.pdf"));
     const pdfDocument = await loadingTask.promise;
     const [page1, page2] = await Promise.all([
@@ -194,11 +220,11 @@ describe("textLayer", function () {
     });
     await serialTextLayer2.render();
 
-    const serialTransform1 = getTransform(serialContainer1),
-      serialTransform2 = getTransform(serialContainer2);
+    const serialLayout1 = getTextLayout(serialTextLayer1),
+      serialLayout2 = getTextLayout(serialTextLayer2);
 
-    expect(serialTransform1.length).toEqual(2);
-    expect(serialTransform2.length).toEqual(2);
+    expect(serialLayout1.length).toEqual(2);
+    expect(serialLayout2.length).toEqual(2);
 
     // Reset any global textLayer-state before rendering in parallel.
     TextLayer.cleanup();
@@ -243,12 +269,665 @@ describe("textLayer", function () {
     expect(textLayer2.textContentItemsStr).toEqual(["Chapter B", "page 2"]);
 
     // Ensure that the transforms are identical when parsing in series/parallel.
-    const transform1 = getTransform(container1),
-      transform2 = getTransform(container2);
-
-    expect(transform1).toEqual(serialTransform1);
-    expect(transform2).toEqual(serialTransform2);
+    expect(getTextLayout(textLayer1)).toEqual(serialLayout1);
+    expect(getTextLayout(textLayer2)).toEqual(serialLayout2);
 
     await loadingTask.destroy();
+  });
+
+  it("fits a single glyph of a font with scaled advances", async function () {
+    const container = createTextLayerContainer();
+    // The 80 em advance of A is encoded with a scale in the font.
+    const textLayer = createSyntheticTextLayer(
+      [{ width: 40, height: 0.5, transform: [0.5, 0, 0, 0.5, 50, 700] }],
+      {
+        container,
+        style: {
+          textLayerFont: {
+            name: "scaled_advances",
+            data: buildTextLayerFont(new Map([[0x41, 80000]]), 1, false, 4),
+            ascent: 1,
+            advanceScale: 4,
+          },
+        },
+      }
+    );
+    try {
+      await textLayer.render();
+      expect(textLayer.textDivs[0].getBoundingClientRect().width).toBeCloseTo(
+        40,
+        0
+      );
+    } finally {
+      textLayer.cancel();
+      container.remove();
+    }
+  });
+
+  describe("when processing many text items", function () {
+    const itemCount = 100;
+    let textLayer, onNextTask;
+
+    beforeEach(function () {
+      textLayer = createSyntheticTextLayer(
+        Array.from({ length: itemCount }, () => ({
+          width: 10,
+          height: 10,
+          transform: [10, 0, 0, 10, 10, 700],
+        }))
+      );
+      onNextTask = null;
+      let now = 0;
+      spyOn(Date, "now").and.callFake(() => {
+        if (onNextTask && textLayer.textDivs.length > 0) {
+          // Queue the callback before the text layer queues its continuation.
+          yieldToEventLoop().then(onNextTask);
+          onNextTask = null;
+        }
+        return (now += 100);
+      });
+    });
+
+    afterEach(function () {
+      textLayer.cancel();
+    });
+
+    it("yields to the event loop", async function () {
+      let countDuringRender = 0;
+      onNextTask = () => {
+        countDuringRender = textLayer.textDivs.length;
+      };
+
+      await textLayer.render();
+      expect(countDuringRender).toBeGreaterThan(0);
+      expect(countDuringRender).toBeLessThan(itemCount);
+      expect(textLayer.textDivs.length).toEqual(itemCount);
+    });
+
+    it("stops when cancelled while yielding", async function () {
+      let countAtCancellation = itemCount;
+      onNextTask = () => {
+        countAtCancellation = textLayer.textDivs.length;
+        textLayer.cancel();
+      };
+
+      await expectAsync(textLayer.render()).toBeRejectedWith(
+        jasmine.any(AbortException)
+      );
+      await yieldToEventLoop();
+      expect(countAtCancellation).toBeLessThan(itemCount);
+      expect(textLayer.textDivs.length).toEqual(countAtCancellation);
+    });
+  });
+
+  describe("with text layer fonts", function () {
+    let loadingTask, textContent, viewport, textLayers;
+
+    const hasFont = (name, ownerDocument = document) =>
+      [...ownerDocument.fonts].some(
+        ({ family }) => family.replaceAll('"', "") === name
+      );
+
+    function createTextLayer(container = document.createElement("div")) {
+      const textLayer = new TextLayer({
+        textContentSource: textContent,
+        container,
+        viewport,
+      });
+      textLayers.push(textLayer);
+      return textLayer;
+    }
+
+    beforeEach(async function () {
+      textLayers = [];
+      loadingTask = getDocument(buildGetDocumentParams("tracemonkey.pdf"));
+      const pdfDocument = await loadingTask.promise;
+      const page = await pdfDocument.getPage(1);
+      textContent = await page.getTextContent({
+        ...textLayerOptions,
+        enableNormalization: false,
+      });
+      viewport = page.getViewport({ scale: 1 });
+    });
+
+    afterEach(async function () {
+      for (const textLayer of textLayers || []) {
+        textLayer.cancel();
+      }
+      await loadingTask?.destroy();
+    });
+
+    it("only scales width-fitted spans when the endpoint moves appreciably", async function () {
+      const item = textContent.items.find(({ str }) => str);
+      const { advanceScale } = textContent.styles[item.fontName].textLayerFont;
+      const fontSize = 20;
+      const scale = 1.00005;
+      // The same relative error moves the endpoint farther in a longer span.
+      textContent.items = [1, 100].map(count => {
+        const advance = count * 0.5;
+        return {
+          ...item,
+          str: "A".repeat(count),
+          transform: [fontSize, 0, 0, fontSize, 10, 100],
+          width: advance * fontSize * scale,
+          letterSpacing: undefined,
+          textLayerAdvance: advance * advanceScale,
+        };
+      });
+      const layer = createTextLayer();
+      await layer.render();
+      const [short, long] = layer.textDivs;
+      expect(short.style.transform).toBe("");
+      expect(getTextMatrix(long).a).toBeCloseTo(scale, 6);
+    });
+
+    it("fits isolated glyphs with the same text and different PDF widths", async function () {
+      const item = textContent.items.find(({ str }) => /^[A-Z]/i.test(str));
+      const widths = [3, 12];
+      textContent.items = widths.map(width => ({
+        ...item,
+        str: item.str[0],
+        width,
+        letterSpacing: undefined,
+        textLayerAdvance: undefined,
+      }));
+      const container = createTextLayerContainer();
+      try {
+        const layer = createTextLayer(container);
+        await layer.render();
+        for (const [i, span] of layer.textDivs.entries()) {
+          expect(span.getBoundingClientRect().width).toBeCloseTo(widths[i], 1);
+        }
+      } finally {
+        container.remove();
+      }
+    });
+
+    it("lays out the text and shares the fonts until the last cancellation", async function () {
+      const first = createTextLayer();
+      const second = createTextLayer();
+      await Promise.all(textLayers.map(textLayer => textLayer.render()));
+
+      const { pageHeight, pageY } = viewport.rawDims;
+      const { items, styles } = textContent;
+      const names = new Set();
+      expect(first.textDivs.length).toEqual(items.length);
+      for (const [i, { style }] of first.textDivs.entries()) {
+        const { name, ascent } = styles[items[i].fontName].textLayerFont;
+        names.add(name);
+        expect(style.fontFamily.replaceAll('"', "")).toBe(name);
+        // The span is moved up by the ascent of the font.
+        const [, , , d, , f] = items[i].transform;
+        expect(parseFloat(style.top)).toBeCloseTo(
+          (100 * (pageY + pageHeight - f - ascent * d)) / pageHeight,
+          2
+        );
+      }
+      expect([...names].every(name => hasFont(name))).toBeTrue();
+      first.cancel();
+      expect([...names].every(name => hasFont(name))).toBeTrue();
+      second.cancel();
+      expect([...names].some(name => hasFont(name))).toBeFalse();
+    });
+
+    it("loads and measures fonts in the container's document", async function () {
+      const iframe = document.createElement("iframe");
+      document.body.append(iframe);
+      const { contentDocument } = iframe;
+      const inner = createTextLayer(contentDocument.createElement("div"));
+      const outer = createTextLayer();
+      const { name } =
+        textContent.styles[textContent.items[0].fontName].textLayerFont;
+
+      try {
+        await inner.render();
+        expect(hasFont(name, contentDocument)).toBeTrue();
+        expect(hasFont(name)).toBeFalse();
+
+        await outer.render();
+        expect(hasFont(name)).toBeTrue();
+        expect(getTextLayout(inner)).toEqual(getTextLayout(outer));
+
+        inner.cancel();
+        expect(hasFont(name, contentDocument)).toBeFalse();
+        expect(hasFont(name)).toBeTrue();
+      } finally {
+        inner.cancel();
+        TextLayer.cleanup();
+        iframe.remove();
+      }
+    });
+
+    it("doesn't load fonts when cancelled before rendering starts", async function () {
+      const { name } =
+        textContent.styles[textContent.items[0].fontName].textLayerFont;
+      const textLayer = createTextLayer();
+      const promise = textLayer.render();
+      textLayer.cancel();
+      await expectAsync(promise).toBeRejectedWith(jasmine.any(AbortException));
+      await new Promise(resolve => {
+        setTimeout(resolve, 0);
+      });
+      expect(textLayer.textDivs).toEqual([]);
+      expect(hasFont(name)).toBeFalse();
+    });
+
+    it("cancels rendering while the fonts are still loading", async function () {
+      const loading = Promise.withResolvers();
+      const started = Promise.withResolvers();
+      spyOnProperty(FontFace.prototype, "loaded", "get").and.callFake(() => {
+        started.resolve();
+        return loading.promise;
+      });
+
+      const textLayer = createTextLayer();
+      const promise = textLayer.render();
+      try {
+        await started.promise;
+        textLayer.cancel();
+        await expectAsync(promise).toBeRejectedWith(
+          jasmine.any(AbortException)
+        );
+        expect(textLayer.textDivs).toEqual([]);
+      } finally {
+        loading.resolve();
+      }
+    });
+
+    it("removes a failed font and renders with the fallback font", async function () {
+      const { fontFamily, textLayerFont } =
+        textContent.styles[textContent.items[0].fontName];
+      textLayerFont.data = new Uint8Array(1);
+      const textLayer = createTextLayer();
+      await textLayer.render();
+
+      expect(hasFont(textLayerFont.name)).toBeFalse();
+      expect(textLayer.textDivs[0].style.fontFamily).toBe(
+        TextLayer.fontFamilyMap.get(fontFamily) || fontFamily
+      );
+    });
+  });
+
+  it("positions glyphs with kerning, letter spacing and uneven word spacing", async function () {
+    const content =
+      "BT /F1 20.00100012 Tf 10 150 Td 1 Tc 3 Tw [(A) 80 (VA) 80 (VA) 80 (V B)] TJ " +
+      "0 -30 Td 0 Tc [(A) -350 (B) -350 (A) -550 (B)] TJ " +
+      "0 -30 Td 80 Tz 0.001 Tc -0.001 Tw (AB CD) Tj ET";
+    const loadingTask = getDocument({ data: buildTextPdf(content) });
+    const container = createTextLayerContainer();
+    let textLayer;
+    try {
+      const page = await (await loadingTask.promise).getPage(1);
+      textLayer = new TextLayer({
+        textContentSource: page.streamTextContent(textLayerOptions),
+        container,
+        viewport: page.getViewport({ scale: 1 }),
+      });
+      await textLayer.render();
+
+      const { textDivs, textContentItemsStr } = textLayer;
+      expect(textContentItemsStr).toEqual(
+        textDivs.map(span => span.textContent)
+      );
+      expect(
+        textContentItemsStr.map(str => str.replaceAll(/\s/gu, " "))
+      ).toEqual(["AVAVAV B", "A B A B", "AB CD"]);
+      expect(container.classList.contains("textLayerFonts")).toBeTrue();
+      const fittedStyle = getComputedStyle(textDivs[0]);
+      expect(fittedStyle.transform).toBe("none");
+      expect(getTextMatrix(textDivs.at(-1)).a).toBeCloseTo(0.8, 6);
+
+      const expectedX = [
+        [10, 22.74, 37.08, 49.82, 64.16, 76.9, 100.8],
+        [10, 30.34, 50.68, 75.02],
+        [10, 20.673, 35.795, 47.348],
+      ];
+      const range = document.createRange();
+      for (const zoom of [1, 4 / 3, 2]) {
+        container.style.setProperty("--total-scale-factor", zoom);
+        const origin = container.getBoundingClientRect().left;
+        for (let line = 0; line < textDivs.length; line++) {
+          const node = textDivs[line].firstChild;
+          let glyph = 0;
+          for (const { 0: char, index } of node.data.matchAll(/\S/gu)) {
+            range.setStart(node, index);
+            range.setEnd(node, index + char.length);
+            const x = (range.getBoundingClientRect().left - origin) / zoom;
+            expect(Math.abs(x - expectedX[line][glyph++]))
+              .withContext(`line ${line + 1}, character ${char}, zoom ${zoom}`)
+              .toBeLessThan(1);
+          }
+          expect(glyph).toBe(expectedX[line].length);
+        }
+      }
+    } finally {
+      textLayer?.cancel();
+      container.remove();
+      await loadingTask.destroy();
+    }
+  });
+
+  async function expectLigatureSpans(content, mappings, expected) {
+    const loadingTask = getDocument({
+      data: buildToUnicodeTextPdf(content, mappings),
+    });
+    const container = createTextLayerContainer();
+    const page = await (await loadingTask.promise).getPage(1);
+    const textContent = await page.getTextContent(textLayerOptions);
+    const textLayer = new TextLayer({
+      textContentSource: textContent,
+      container,
+      viewport: page.getViewport({ scale: 1 }),
+    });
+    await textLayer.render();
+
+    const textDivs = textLayer.textDivs.filter(span => span.textContent);
+    const features = textDivs.map(span => span.style.fontFeatureSettings);
+    expect(
+      textDivs.map((span, i) => [span.textContent, !!features[i]])
+    ).toEqual(expected);
+    const range = document.createRange();
+    const items = textContent.items.filter(item => item.str);
+    for (const [i, span] of textDivs.entries()) {
+      range.selectNodeContents(span);
+      expect(range.getBoundingClientRect().width).toBeCloseTo(
+        items[i].width,
+        0
+      );
+    }
+
+    textLayer.cancel();
+    container.remove();
+    await loadingTask.destroy();
+    return features;
+  }
+
+  it("uses different features for glyphs mapping to the same text with different advances", async function () {
+    const [, first, second] = await expectLigatureSpans(
+      "BT /F1 20 Tf 10 150 Td (CDEXM) Tj ET",
+      [
+        ["X", "CDE"],
+        ["M", "CDE"],
+      ],
+      [
+        ["CDE", false],
+        ["CDE", true],
+        ["CDE", true],
+      ]
+    );
+    expect(first).not.toEqual(second);
+  });
+
+  it("keeps the PDF advance when shaping composes the mapped characters", async function () {
+    await expectLigatureSpans(
+      "BT /F1 20 Tf 10 150 Td (X\\351) Tj ET",
+      [["X", "e\u0301"]],
+      [
+        ["e\u0301", true],
+        ["é", false],
+      ]
+    );
+  });
+
+  it("measures mapped text that needs more than one shaping run", async function () {
+    await expectLigatureSpans(
+      "BT /F1 20 Tf 10 150 Td (X) Tj 0 -30 Td (Y) Tj 0 -30 Td (Z) Tj ET",
+      [
+        ["X", "Wא"],
+        ["Y", "a\u200cb"],
+        ["Z", "aЖ"],
+      ],
+      [
+        ["אW", false],
+        ["a\u200cb", false],
+        ["aЖ", false],
+      ]
+    );
+  });
+
+  describe("vertical text", function () {
+    let loadingTask, container, textLayer, range;
+
+    async function renderTextLayer(content, textOptions) {
+      loadingTask = getDocument({
+        data: buildVerticalTextPdf(content),
+        cMapUrl: CMAP_URL,
+        useWorkerFetch: false,
+      });
+      const page = await (await loadingTask.promise).getPage(1);
+      range = document.createRange();
+      container = createTextLayerContainer();
+      textLayer = new TextLayer({
+        textContentSource: page.streamTextContent({
+          ...textLayerOptions,
+          ...textOptions,
+        }),
+        container,
+        viewport: page.getViewport({ scale: 1 }),
+      });
+      await textLayer.render();
+    }
+
+    afterEach(async function () {
+      textLayer?.cancel();
+      container?.remove();
+      await loadingTask?.destroy();
+      range = textLayer = container = loadingTask = null;
+    });
+
+    function getTextRect(span, start = 0, end = span.textContent.length) {
+      const node = span.firstChild;
+      range.setStart(node, start);
+      range.setEnd(node, end);
+      return range.getBoundingClientRect();
+    }
+
+    function getGlyphRects(span) {
+      let offset = 0;
+      return Array.from(span.textContent, char => {
+        const start = offset;
+        offset += char.length;
+        return getTextRect(span, start, offset);
+      });
+    }
+
+    it("keeps vertical columns aligned without measuring on canvas", async function () {
+      TextLayer.cleanup();
+      const getContext = spyOn(
+        HTMLCanvasElement.prototype,
+        "getContext"
+      ).and.callThrough();
+      const measureText = spyOn(
+        CanvasRenderingContext2D.prototype,
+        "measureText"
+      ).and.callThrough();
+      const fontSize = 9.2126;
+      await renderTextLayer(
+        "BT /F1 10 Tf 1 0 -.5 2 40 180 Tm <30423044> Tj " +
+          `/F1 ${fontSize} Tf 1 0 0 1 120 180 Tm <${"3042".repeat(20)}> Tj ET`
+      );
+
+      const [skewed, long] = textLayer.textDivs;
+      const { writingMode, textOrientation } = getComputedStyle(long);
+      expect(writingMode).toBe("vertical-rl");
+      expect(textOrientation).toBe("sideways");
+
+      const matrix = getTextMatrix(skewed);
+      const size = parseFloat(skewed.style.fontSize);
+      expect(matrix.a * size).toBeCloseTo(10, 5);
+      expect(matrix.b * size).toBeCloseTo(0, 5);
+      expect(matrix.c * size).toBeCloseTo(5, 5);
+      expect(matrix.d * size).toBeCloseTo(20, 5);
+
+      const advance = 0.9 * fontSize;
+      for (const zoom of [1, 4 / 3, 2, 3]) {
+        container.style.setProperty("--total-scale-factor", zoom);
+        const origin = long.getBoundingClientRect().top;
+        for (const [i, rect] of getGlyphRects(long).entries()) {
+          const offset = (rect.top - origin) / zoom;
+          expect(offset)
+            .withContext(`glyph ${i} at zoom ${zoom}`)
+            .toBeCloseTo(i * advance, 0);
+        }
+      }
+      expect(getContext).not.toHaveBeenCalled();
+      expect(measureText).not.toHaveBeenCalled();
+    });
+
+    it("uses the PDF vertical advances and kerning for selection", async function () {
+      // An 18 px advance, 1 px character spacing and a -3 px pair adjustment.
+      await renderTextLayer(
+        "BT /F1 20 Tf -1 Tc 40 180 Td [<3042> -150 <30443042> -150 <304430fcff11>] TJ ET",
+        { enableNormalization: false }
+      );
+      expect(textLayer.textContentItemsStr).toEqual(["あいあいー１"]);
+      const { left, top } = container.getBoundingClientRect();
+      const rects = getGlyphRects(textLayer.textDivs[0]);
+      for (const [i, expectedTop] of [20, 36, 55, 71, 90, 109].entries()) {
+        expect(rects[i].top - top).toBeCloseTo(expectedTop, 0);
+        expect(rects[i].left - left).toBeCloseTo(30, 0);
+        expect(rects[i].width).toBeCloseTo(20, 0);
+      }
+    });
+
+    it("fits a lone space in a rotated column to its gap", async function () {
+      await renderTextLayer(
+        "BT /F1 20 Tf 50 Tz -2 Tc 0 1 -1 0 20 80 Tm [100 <3048304a> 800 <3042>] TJ ET"
+      );
+      const { textDivs, textContentItemsStr } = textLayer;
+      const index = textContentItemsStr.indexOf(" ");
+      const origin = container.getBoundingClientRect().left;
+      const space = getTextRect(textDivs[index]);
+      expect(space.left - origin).toBeCloseTo(60, 0);
+      expect(space.width).toBeCloseTo(18, 0);
+      expect(getTextRect(textDivs[index + 1]).left - origin).toBeCloseTo(78, 0);
+    });
+
+    it("measures vertical spans containing emoji on canvas", async function () {
+      const measureText = spyOn(
+        CanvasRenderingContext2D.prototype,
+        "measureText"
+      ).and.callThrough();
+      await renderTextLayer(
+        "BT /F1 20 Tf 50 Tz 40 180 Td <304226153046> Tj ET"
+      );
+      expect(measureText).toHaveBeenCalledOnceWith("あ☕う");
+      const origin = container.getBoundingClientRect().top;
+      for (const [i, rect] of getGlyphRects(textLayer.textDivs[0]).entries()) {
+        expect(rect.top - origin).toBeCloseTo(20 + i * 18, 0);
+      }
+    });
+
+    it("keeps vertical writing when find highlights span boundaries", async function () {
+      await renderTextLayer(
+        "BT /F1 20 Tf 120 180 Td <30423044> Tj " +
+          "-40 0 Td <30463048> Tj -40 0 Td <304a304b> Tj ET"
+      );
+      const { textDivs, textContentItemsStr } = textLayer;
+      const middle = textDivs[1];
+      const highlighter = new TextHighlighter({
+        findController: {
+          highlightMatches: true,
+          pageMatches: [[1]],
+          pageMatchesLength: [[2 * textContentItemsStr[0].length]],
+          selected: { pageIdx: 0, matchIdx: 0 },
+          state: { highlightAll: false },
+          scrollMatchIntoView() {},
+        },
+        eventBus: new EventBus(),
+        pageIndex: 0,
+      });
+      highlighter.setTextMapping(textDivs, textContentItemsStr);
+      highlighter.enable();
+      try {
+        expect(middle.classList.contains("selected")).toBeTrue();
+        expect(getComputedStyle(middle).writingMode).toBe("vertical-rl");
+      } finally {
+        highlighter.disable();
+      }
+      expect(middle.classList.contains("highlight")).toBeFalse();
+      expect(getComputedStyle(middle).writingMode).toBe("vertical-rl");
+    });
+  });
+
+  it("measures the text with the correct font after computing the ascent", async function () {
+    const scale = 1.5;
+    const userUnit = 2;
+    const pageScale = scale * userUnit;
+    const measuredSizes = [DEFAULT_FONT_SIZE, DEFAULT_FONT_SIZE + 3];
+    const items = measuredSizes.map(size => {
+      const fontSize = size / pageScale;
+      return {
+        str: "Hello World",
+        width: 5 * fontSize,
+        height: fontSize,
+        transform: [fontSize, 0, 0, fontSize, 50, 700],
+      };
+    });
+
+    // Force the ascent to be computed for this font.
+    TextLayer.cleanup();
+
+    // Use DPR 1 so the first run and the ascent use the same canvas font.
+    spyOnProperty(OutputScale, "pixelRatio", "get").and.returnValue(1);
+    const setFont = spyOnProperty(
+      CanvasRenderingContext2D.prototype,
+      "font",
+      "set"
+    ).and.callThrough();
+    const textLayer = createSyntheticTextLayer(items, {
+      viewport: createViewport({ scale, userUnit }),
+    });
+    await textLayer.render();
+
+    const [first, second] = textLayer.textDivs.map(getTextMatrix);
+    expect(first.a / second.a).toBeCloseTo(1, 1);
+    // The family can be mapped (e.g. Calibri on Windows), see fontFamilyMap.
+    expect(setFont).toHaveBeenCalledWith(
+      jasmine.stringMatching(new RegExp(`^${measuredSizes[1]}px `))
+    );
+  });
+
+  it("positions the text precisely", async function () {
+    const viewport = createViewport();
+    const { pageWidth, pageX } = viewport.rawDims;
+    // Badly rounded with two decimals: 10.00% instead of 10.0045%.
+    const left = (pageWidth * 10.0045) / 100;
+
+    const textLayer = createSyntheticTextLayer(
+      [{ width: 10, height: 10, transform: [10, 0, 0, 10, pageX + left, 100] }],
+      { viewport }
+    );
+    await textLayer.render();
+
+    const { style } = textLayer.textDivs[0];
+    expect(
+      Math.abs((parseFloat(style.left) * pageWidth) / 100 - left)
+    ).toBeLessThan(5e-3);
+  });
+
+  it("preserves the orientation of rotated and skewed text", async function () {
+    const textLayer = createSyntheticTextLayer([
+      { transform: [6, 8, -8, 6, 50, 100], width: 10, height: 10 },
+      { transform: [10, 0, 2, 10, 50, 100], width: 10, height: 10 },
+    ]);
+    await textLayer.render();
+
+    const [rotated, skewed] = textLayer.textDivs.map(getTextMatrix);
+    expect(rotated.b / rotated.a).toBeCloseTo(-4 / 3, 6);
+    expect(rotated.c / rotated.d).toBeCloseTo(4 / 3, 6);
+    expect(skewed.b).toBe(0);
+    expect(skewed.c / skewed.d).toBeCloseTo(-0.2, 6);
+  });
+
+  it("fits isolated stretched glyphs regardless of baseline orientation", async function () {
+    const textLayer = createSyntheticTextLayer([
+      { transform: [50, 0, 0, 30, 50, 100], width: 50, height: 30 },
+      { transform: [30, 40, 0, 30, 50, 100], width: 50, height: 30 },
+    ]);
+    await textLayer.render();
+
+    const [horizontal, angled] = textLayer.textDivs.map(getTextMatrix);
+    expect(Math.hypot(angled.a, angled.b) / horizontal.a).toBeCloseTo(1, 5);
   });
 });

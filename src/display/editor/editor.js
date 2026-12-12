@@ -22,20 +22,16 @@ import {
   ColorManager,
   KeyboardManager,
 } from "./tools.js";
-import {
-  FeatureTest,
-  MathClamp,
-  shadow,
-  unreachable,
-} from "../../shared/util.js";
-import { noContextMenu, stopEvent } from "../display_utils.js";
+import { FeatureTest, shadow, unreachable } from "../../shared/util.js";
+import { noContextMenu, stopEvent } from "../dom_utils.js";
 import { AltText } from "./alt_text.js";
 import { Comment } from "./comment.js";
 import { EditorToolbar } from "./toolbar.js";
+import { MathClamp } from "../../shared/math_clamp.js";
 import { TouchManager } from "../touch_manager.js";
 
 /**
- * @typedef {Object} AnnotationEditorParameters
+ * @typedef {object} AnnotationEditorParameters
  * @property {AnnotationEditorUIManager} uiManager - the global manager
  * @property {AnnotationEditorLayer} parent - the layer containing this editor
  * @property {string} id - editor id
@@ -113,6 +109,8 @@ class AnnotationEditor {
 
   static _l10n = null;
 
+  static _l10nAlert = null;
+
   static _l10nResizer = null;
 
   #isDraggable = false;
@@ -139,26 +137,23 @@ class AnnotationEditor {
       this,
       "_resizerKeyboardManager",
       new KeyboardManager([
-        [["ArrowLeft", "mac+ArrowLeft"], resize, { args: [-small, 0] }],
+        [["ArrowLeft"], resize, { args: [-small, 0] }],
         [
           ["ctrl+ArrowLeft", "mac+shift+ArrowLeft"],
           resize,
           { args: [-big, 0] },
         ],
-        [["ArrowRight", "mac+ArrowRight"], resize, { args: [small, 0] }],
+        [["ArrowRight"], resize, { args: [small, 0] }],
         [
           ["ctrl+ArrowRight", "mac+shift+ArrowRight"],
           resize,
           { args: [big, 0] },
         ],
-        [["ArrowUp", "mac+ArrowUp"], resize, { args: [0, -small] }],
+        [["ArrowUp"], resize, { args: [0, -small] }],
         [["ctrl+ArrowUp", "mac+shift+ArrowUp"], resize, { args: [0, -big] }],
-        [["ArrowDown", "mac+ArrowDown"], resize, { args: [0, small] }],
+        [["ArrowDown"], resize, { args: [0, small] }],
         [["ctrl+ArrowDown", "mac+shift+ArrowDown"], resize, { args: [0, big] }],
-        [
-          ["Escape", "mac+Escape"],
-          AnnotationEditor.prototype._stopResizingWithKeyboard,
-        ],
+        [["Escape"], AnnotationEditor.prototype._stopResizingWithKeyboard],
       ])
     );
   }
@@ -196,8 +191,7 @@ class AnnotationEditor {
     } = this.parent.viewport;
 
     this.rotation = rotation;
-    this.pageRotation =
-      (360 + rotation - this._uiManager.viewParameters.rotation) % 360;
+    this.pageRotation = this.#getPageRotation(rotation);
     this.pageDimensions = [pageWidth, pageHeight];
     this.pageTranslation = [pageX, pageY];
 
@@ -246,12 +240,20 @@ class AnnotationEditor {
 
   /**
    * Initialize the l10n stuff for this type of editor.
-   * @param {Object} l10n
+   * @param {object} l10n
    */
   static initialize(l10n, _uiManager) {
     AnnotationEditor._l10n ??= l10n;
 
-    AnnotationEditor._l10nResizer ||= Object.freeze({
+    AnnotationEditor._l10nAlert ??= Object.freeze({
+      highlight: "pdfjs-editor-highlight-added-alert",
+      freetext: "pdfjs-editor-freetext-added-alert",
+      ink: "pdfjs-editor-ink-added-alert",
+      stamp: "pdfjs-editor-stamp-added-alert",
+      signature: "pdfjs-editor-signature-added-alert",
+    });
+
+    AnnotationEditor._l10nResizer ??= Object.freeze({
       topLeft: "pdfjs-editor-resizer-top-left",
       topMiddle: "pdfjs-editor-resizer-top-middle",
       topRight: "pdfjs-editor-resizer-top-right",
@@ -358,7 +360,7 @@ class AnnotationEditor {
 
   /**
    * Add some commands into the CommandManager (undo/redo stuff).
-   * @param {Object} params
+   * @param {object} params
    */
   addCommands(params) {
     this._uiManager.addCommands(params);
@@ -383,18 +385,115 @@ class AnnotationEditor {
   }
 
   setParent(parent) {
-    if (parent !== null) {
-      this.pageIndex = parent.pageIndex;
-      this.pageDimensions = parent.pageDimensions;
-    } else {
+    if (!parent) {
       // The editor is being removed from the DOM, so we need to stop resizing.
       this.#stopResizing();
 
       // Remove the fake annotation in the annotation layer.
       this.#fakeAnnotation?.remove();
       this.#fakeAnnotation = null;
+      this.parent = null;
+      return;
     }
+
     this.parent = parent;
+    const {
+      rotation,
+      rawDims: { pageX, pageY },
+    } = parent.viewport;
+    this.#updatePage(
+      parent.pageIndex,
+      parent.pageDimensions,
+      [pageX, pageY],
+      this.#getPageRotation(rotation)
+    );
+  }
+
+  #getPageRotation(viewportRotation) {
+    return (
+      (360 + viewportRotation - this._uiManager.viewParameters.rotation) % 360
+    );
+  }
+
+  #updatePage(pageIndex, pageDimensions, pageTranslation, pageRotation) {
+    const [oldWidth, oldHeight] = this.pageDimensions;
+    const [width, height] = pageDimensions;
+    const dimensionsChanged = oldWidth !== width || oldHeight !== height;
+    const rotationChanged = this.pageRotation !== pageRotation;
+    const rotation = this._positionRotationOnPage(pageRotation);
+    this.pageIndex = pageIndex;
+    this.pageDimensions = pageDimensions;
+    this.pageTranslation = pageTranslation;
+    this.pageRotation = pageRotation;
+
+    if (dimensionsChanged) {
+      // Keep the size in PDF units.
+      this.width *= oldWidth / width;
+      this.height *= oldHeight / height;
+    }
+    if (!this.div) {
+      return;
+    }
+    // Keep free text sized by its content.
+    if (dimensionsChanged && this.div.style.width) {
+      this.setDims();
+    }
+    if (rotationChanged && this._canChangeRotation) {
+      this._setRotation(rotation);
+    }
+    if (dimensionsChanged || rotationChanged) {
+      this.#setMaxDimensions();
+    }
+    if (rotationChanged) {
+      this.rotate(this.parentRotation);
+    }
+  }
+
+  /**
+   * @returns {boolean} Whether the editor can rotate to stay upright.
+   */
+  get _canChangeRotation() {
+    return true;
+  }
+
+  get _positionRotation() {
+    return this.rotation;
+  }
+
+  _positionRotationOnPage(pageRotation) {
+    return this._canChangeRotation
+      ? (360 + this._positionRotation + pageRotation - this.pageRotation) % 360
+      : this._positionRotation;
+  }
+
+  canFitOnPage(parent) {
+    const rotation = this._positionRotationOnPage(
+      this.#getPageRotation(parent.viewport.rotation)
+    );
+    let [width, height] = parent.pageDimensions;
+    if (rotation % 180 !== 0) {
+      [width, height] = [height, width];
+    }
+    const [pageWidth, pageHeight] = this.pageDimensions;
+    return (
+      this.width * pageWidth <= width && this.height * pageHeight <= height
+    );
+  }
+
+  _setRotation(rotation) {
+    this.rotation = rotation;
+    this.div.setAttribute("data-editor-rotation", (360 - rotation) % 360);
+  }
+
+  #setMaxDimensions() {
+    const { style } = this.div;
+    if (this._positionRotation % 180 === 0) {
+      style.maxWidth = style.maxHeight = "";
+      return;
+    }
+    const [parentWidth, parentHeight] = this.parentDimensions;
+    style.maxWidth = `${((100 * parentHeight) / parentWidth).toFixed(2)}%`;
+    style.maxHeight = `${((100 * parentWidth) / parentHeight).toFixed(2)}%`;
   }
 
   /**
@@ -416,11 +515,7 @@ class AnnotationEditor {
    * @param {FocusEvent} event
    */
   focusout(event) {
-    if (!this._focusEventsAllowed) {
-      return;
-    }
-
-    if (!this.isAttachedToDOM) {
+    if (!this._focusEventsAllowed || !this.isAttachedToDOM) {
       return;
     }
 
@@ -500,7 +595,7 @@ class AnnotationEditor {
     this.x += x / width;
     this.y += y / height;
 
-    this._onTranslating(this.x, this.y);
+    this._onTranslating();
 
     this.fixAndSetPosition();
   }
@@ -529,69 +624,59 @@ class AnnotationEditor {
   }
 
   translationDone() {
-    this._onTranslated(this.x, this.y);
+    this._onTranslated();
   }
 
+  /**
+   * Drag the editor by a delta in screen coordinates.
+   * @param {number} tx
+   * @param {number} ty
+   */
   drag(tx, ty) {
     this.#initialRect ||= [this.x, this.y, this.width, this.height];
-    const {
-      div,
-      parentDimensions: [parentWidth, parentHeight],
-    } = this;
-    this.x += tx / parentWidth;
-    this.y += ty / parentHeight;
+    const [width, height] = this.parentDimensions;
+    const [dx, dy] = this.screenToPageTranslation(tx, ty);
+    this.x += dx / width;
+    this.y += dy / height;
+    // A selected editor can outlive its page layer.
     if (this.parent && (this.x < 0 || this.x > 1 || this.y < 0 || this.y > 1)) {
-      // It's possible to not have a parent: for example, when the user is
-      // dragging all the selected editors but this one on a page which has been
-      // destroyed.
-      // It's why we need to check for it. In such a situation, it isn't really
-      // a problem to not find a new parent: it's something which is related to
-      // what the user is seeing, hence it depends on how pages are layed out.
-
-      // The element will be outside of its parent so change the parent.
+      // The DOM still has the editor's previous position.
       const { x, y } = this.div.getBoundingClientRect();
-      if (this.parent.findNewParent(this, x, y)) {
-        this.x -= Math.floor(this.x);
-        this.y -= Math.floor(this.y);
+      const [screenX, screenY] = this.#pageToScreenPoint(this.x, this.y);
+      if (this.parent.findNewParent(this, x + tx, y + ty)) {
+        [this.x, this.y] = this.#screenToPagePoint(screenX, screenY);
       }
     }
 
-    // The editor can be moved wherever the user wants, so we don't need to fix
-    // the position: it'll be done when the user will release the mouse button.
-
-    let { x, y } = this;
-    const [bx, by] = this.getBaseTranslation();
-    x += bx;
-    y += by;
-
-    const { style } = div;
-    style.left = `${(100 * x).toFixed(2)}%`;
-    style.top = `${(100 * y).toFixed(2)}%`;
-
-    this._onTranslating(x, y);
-
-    div.scrollIntoView({ block: "nearest" });
+    // Let the editor cross page boundaries during the drag.
+    this.#setPosition();
+    this._onTranslating();
   }
 
   /**
    * Called when the editor is being translated.
-   * @param {number} x - in page coordinates.
-   * @param {number} y - in page coordinates.
    */
-  _onTranslating(x, y) {}
+  _onTranslating() {}
 
   /**
    * Called when the editor has been translated.
-   * @param {number} x - in page coordinates.
-   * @param {number} y - in page coordinates.
    */
-  _onTranslated(x, y) {}
+  _onTranslated() {}
 
   get _hasBeenMoved() {
     return (
       !!this.#initialRect &&
       (this.#initialRect[0] !== this.x || this.#initialRect[1] !== this.y)
     );
+  }
+
+  _getTranslatedRect([x1, y1, x2, y2]) {
+    const [initialX, initialY] = this.#initialRect ?? [this.x, this.y];
+    const [pageWidth, pageHeight] = this.pageDimensions;
+    const dx = (this.x - initialX) * pageWidth;
+    // Editor y increases down the page, while PDF y increases upwards.
+    const dy = (initialY - this.y) * pageHeight;
+    return [x1 + dx, y1 + dy, x2 + dx, y2 + dy];
   }
 
   get _hasBeenResized() {
@@ -612,18 +697,12 @@ class AnnotationEditor {
   getBaseTranslation() {
     const [parentWidth, parentHeight] = this.parentDimensions;
     const { _borderLineWidth } = AnnotationEditor;
-    const x = _borderLineWidth / parentWidth;
-    const y = _borderLineWidth / parentHeight;
-    switch (this.rotation) {
-      case 90:
-        return [-x, y];
-      case 180:
-        return [x, y];
-      case 270:
-        return [x, -y];
-      default:
-        return [-x, -y];
-    }
+    const [dx, dy] = AnnotationEditor._rotatePoint(
+      -_borderLineWidth,
+      -_borderLineWidth,
+      this.rotation
+    );
+    return [dx / parentWidth, dy / parentHeight];
   }
 
   /**
@@ -636,11 +715,10 @@ class AnnotationEditor {
 
   /**
    * Fix the position of the editor in order to keep it inside its parent page.
-   * @param {number} [rotation] - the rotation of the page.
    */
-  fixAndSetPosition(rotation = this.rotation) {
+  fixAndSetPosition() {
     const {
-      div: { style },
+      _positionRotation: rotation,
       pageDimensions: [pageWidth, pageHeight],
     } = this;
     let { x, y, width, height } = this;
@@ -648,6 +726,41 @@ class AnnotationEditor {
     height *= pageHeight;
     x *= pageWidth;
     y *= pageHeight;
+
+    let tx = 0;
+    let ty = 0;
+    const toolbar =
+      this._uiManager._keepToolbarInPage && this._editToolbar?.div;
+    if (toolbar?.offsetParent) {
+      // Offset metrics ignore transforms; include the toolbar before rotating.
+      const scale = this.parentScale;
+      const toolbarLeft = toolbar.offsetLeft + this.div.clientLeft;
+      const toolbarTop = toolbar.offsetTop + this.div.clientTop;
+      const left = Math.min(0, toolbarLeft) / scale;
+      const top = Math.min(0, toolbarTop) / scale;
+      const widthWithToolbar =
+        width -
+        left +
+        Math.max(0, toolbarLeft + toolbar.offsetWidth - this.div.offsetWidth) /
+          scale;
+      const heightWithToolbar =
+        height -
+        top +
+        Math.max(0, toolbarTop + toolbar.offsetHeight - this.div.offsetHeight) /
+          scale;
+      // Keep the editor in the page if the toolbar cannot fit.
+      if (widthWithToolbar <= (rotation % 180 ? pageHeight : pageWidth)) {
+        width = widthWithToolbar;
+        tx = left;
+      }
+      if (heightWithToolbar <= (rotation % 180 ? pageWidth : pageHeight)) {
+        height = heightWithToolbar;
+        ty = top;
+      }
+      [tx, ty] = AnnotationEditor._rotatePoint(tx, ty, rotation);
+      x += tx;
+      y += ty;
+    }
 
     if (this._mustFixPosition) {
       switch (rotation) {
@@ -670,20 +783,52 @@ class AnnotationEditor {
       }
     }
 
-    this.x = x /= pageWidth;
-    this.y = y /= pageHeight;
+    this.x = (x - tx) / pageWidth;
+    this.y = (y - ty) / pageHeight;
+    this.setPosition();
+  }
 
-    const [bx, by] = this.getBaseTranslation();
-    x += bx;
-    y += by;
-
-    style.left = `${(100 * x).toFixed(2)}%`;
-    style.top = `${(100 * y).toFixed(2)}%`;
-
+  setPosition() {
+    this.#setPosition();
     this.moveInDOM();
   }
 
-  static #rotatePoint(x, y, angle) {
+  #setPosition() {
+    const { style } = this.div;
+    const [bx, by] = this.getBaseTranslation();
+    style.left = `${(100 * (this.x + bx)).toFixed(2)}%`;
+    style.top = `${(100 * (this.y + by)).toFixed(2)}%`;
+  }
+
+  /**
+   * Convert normalized, unrotated page coordinates to client coordinates.
+   * @param {number} x
+   * @param {number} y
+   * @returns {Array<number>}
+   */
+  #pageToScreenPoint(x, y) {
+    const { x: left, y: top, width, height } = this.parentBoundingClientRect;
+    // Rotate normalized coordinates around the page center.
+    [x, y] = this.pageTranslationToScreen(x - 0.5, y - 0.5);
+    return [left + (x + 0.5) * width, top + (y + 0.5) * height];
+  }
+
+  /**
+   * Convert client coordinates to normalized, unrotated page coordinates.
+   * @param {number} x
+   * @param {number} y
+   * @returns {Array<number>}
+   */
+  #screenToPagePoint(x, y) {
+    const { x: left, y: top, width, height } = this.parentBoundingClientRect;
+    [x, y] = this.screenToPageTranslation(
+      (x - left) / width - 0.5,
+      (y - top) / height - 0.5
+    );
+    return [x + 0.5, y + 0.5];
+  }
+
+  static _rotatePoint(x, y, angle) {
     switch (angle) {
       case 90:
         return [y, -x];
@@ -702,7 +847,7 @@ class AnnotationEditor {
    * @param {number} y
    */
   screenToPageTranslation(x, y) {
-    return AnnotationEditor.#rotatePoint(x, y, this.parentRotation);
+    return AnnotationEditor._rotatePoint(x, y, this.parentRotation);
   }
 
   /**
@@ -711,7 +856,7 @@ class AnnotationEditor {
    * @param {number} y
    */
   pageTranslationToScreen(x, y) {
-    return AnnotationEditor.#rotatePoint(x, y, 360 - this.parentRotation);
+    return AnnotationEditor._rotatePoint(x, y, 360 - this.parentRotation);
   }
 
   #getRotationMatrix(rotation) {
@@ -795,6 +940,8 @@ class AnnotationEditor {
       this.#resizersDiv.append(div);
       div.classList.add("resizer", name);
       div.setAttribute("data-resizer-name", name);
+      div.setAttribute("role", "spinbutton");
+      div.setAttribute("data-l10n-id", AnnotationEditor._l10nResizer[name]);
       div.addEventListener(
         "pointerdown",
         this.#resizerPointerdown.bind(this, name),
@@ -1341,31 +1488,14 @@ class AnnotationEditor {
     this.setInForeground();
     this.#addFocusListeners();
 
-    const [parentWidth, parentHeight] = this.parentDimensions;
-    if (this.parentRotation % 180 !== 0) {
-      div.style.maxWidth = `${((100 * parentHeight) / parentWidth).toFixed(
-        2
-      )}%`;
-      div.style.maxHeight = `${((100 * parentWidth) / parentHeight).toFixed(
-        2
-      )}%`;
-    }
+    this.#setMaxDimensions();
 
     const [tx, ty] = this.getInitialTranslation();
     this.translate(tx, ty);
 
     bindEvents(this, div, ["keydown", "pointerdown", "dblclick"]);
 
-    if (this.isResizable && this._uiManager._supportsPinchToZoom) {
-      this.#touchManager ||= new TouchManager({
-        container: div,
-        isPinchingDisabled: () => !this.isSelected,
-        onPinchStart: this.#touchPinchStartCallback.bind(this),
-        onPinching: this.#touchPinchCallback.bind(this),
-        onPinchEnd: this.#touchPinchEndCallback.bind(this),
-        signal: this._uiManager._signal,
-      });
-    }
+    this.#addTouchManager();
 
     this.addStandaloneCommentButton();
     this._uiManager._editorUndoBar?.hide();
@@ -1520,13 +1650,16 @@ class AnnotationEditor {
             stopEvent(e);
             return;
           }
-          const [tx, ty] = this.screenToPageTranslation(
-            x - this.#prevDragX,
-            y - this.#prevDragY
-          );
+          const tx = x - this.#prevDragX;
+          const ty = y - this.#prevDragY;
           this.#prevDragX = x;
           this.#prevDragY = y;
           this._uiManager.dragSelectedEditors(tx, ty);
+          // Keep the editor where the drag started in view. Calling
+          // `scrollIntoView` here does it once per handled pointermove, after
+          // `dragSelectedEditors` has moved the selection, rather than once
+          // from every selected editor's `drag` method.
+          this.div.scrollIntoView({ block: "nearest" });
         },
         opts
       );
@@ -1590,12 +1723,46 @@ class AnnotationEditor {
     }, 0);
   }
 
-  _setParentAndPosition(parent, x, y) {
-    parent.changeParent(this);
+  get dragState() {
+    return {
+      x: this.x,
+      y: this.y,
+      pageIndex: this.pageIndex,
+      pageDimensions: this.pageDimensions,
+      pageTranslation: this.pageTranslation,
+      pageRotation: this.pageRotation,
+    };
+  }
+
+  _setParentAndPosition(parent, state, fixPosition = false) {
+    const { x, y, pageIndex, pageDimensions, pageTranslation, pageRotation } =
+      state;
+    if (parent) {
+      parent.changeParent(this);
+    } else {
+      // Restore page geometry for serialization while the layer is absent.
+      this.parent?.detach(this);
+      this.setParent(null);
+      this.div.remove();
+      this.isAttachedToDOM = false;
+      this.#updatePage(
+        pageIndex,
+        pageDimensions,
+        pageTranslation,
+        pageRotation
+      );
+    }
     this.x = x;
     this.y = y;
-    this.fixAndSetPosition();
+    if (fixPosition) {
+      this.fixAndSetPosition();
+    } else {
+      this.setPosition();
+    }
     this._onTranslated();
+    if (parent && !this.isAttachedToDOM) {
+      parent.addOrRebuild(this);
+    }
   }
 
   /**
@@ -1800,6 +1967,25 @@ class AnnotationEditor {
     this.div.addEventListener("focusout", this.focusout.bind(this), { signal });
   }
 
+  #addTouchManager() {
+    if (
+      this.#touchManager ||
+      !this.div ||
+      !this.isResizable ||
+      !this._uiManager._supportsPinchToZoom
+    ) {
+      return;
+    }
+    this.#touchManager = new TouchManager({
+      container: this.div,
+      isPinchingDisabled: () => !this.isSelected,
+      onPinchStart: this.#touchPinchStartCallback.bind(this),
+      onPinching: this.#touchPinchCallback.bind(this),
+      onPinchEnd: this.#touchPinchEndCallback.bind(this),
+      signal: this._uiManager._signal,
+    });
+  }
+
   /**
    * Rebuild the editor in case it has been removed on undo.
    *
@@ -1807,11 +1993,12 @@ class AnnotationEditor {
    */
   rebuild() {
     this.#addFocusListeners();
+    this.#addTouchManager();
   }
 
   /**
    * Rotate the editor when the page is rotated.
-   * @param {number} angle
+   * @param {number} _angle
    */
   rotate(_angle) {}
 
@@ -1822,7 +2009,7 @@ class AnnotationEditor {
 
   /**
    * Serialize the editor when it has been deleted.
-   * @returns {Object}
+   * @returns {object}
    */
   serializeDeleted() {
     return {
@@ -1840,8 +2027,8 @@ class AnnotationEditor {
    *
    * To implement in subclasses.
    * @param {boolean} [isForCopying]
-   * @param {Object | null} [context]
-   * @returns {Object | null}
+   * @param {object | null} [context]
+   * @returns {object | null}
    */
   serialize(isForCopying = false, context = null) {
     return {
@@ -1857,8 +2044,7 @@ class AnnotationEditor {
   /**
    * Deserialize the editor.
    * The result of the deserialization is a new editor.
-   *
-   * @param {Object} data
+   * @param {object} data
    * @param {AnnotationEditorLayer} parent
    * @param {AnnotationEditorUIManager} uiManager
    * @returns {Promise<AnnotationEditor | null>}
@@ -1914,6 +2100,11 @@ class AnnotationEditor {
       // undo/redo so we must commit it before.
       this.commit();
     }
+    // End an active pinch before detaching: its callback uses `parent` and
+    // records the resize.
+    this.#touchManager?.destroy();
+    this.#touchManager = null;
+
     if (this.parent) {
       this.parent.remove(this);
     } else {
@@ -1934,8 +2125,6 @@ class AnnotationEditor {
       this.#telemetryTimeouts = null;
     }
     this.parent = null;
-    this.#touchManager?.destroy();
-    this.#touchManager = null;
     this.#fakeAnnotation?.remove();
     this.#fakeAnnotation = null;
   }
@@ -1957,6 +2146,9 @@ class AnnotationEditor {
     }
   }
 
+  /**
+   * @returns {Array<number>|null}
+   */
   get toolbarPosition() {
     return null;
   }
@@ -2038,13 +2230,11 @@ class AnnotationEditor {
       const signal = this._uiManager._signal;
       for (const div of this.#allResizerDivs) {
         const name = div.getAttribute("data-resizer-name");
-        div.setAttribute("role", "spinbutton");
         div.addEventListener("keydown", boundResizerKeydown, { signal });
         div.addEventListener("blur", boundResizerBlur, { signal });
         div.addEventListener("focus", this.#resizerFocus.bind(this, name), {
           signal,
         });
-        div.setAttribute("data-l10n-id", AnnotationEditor._l10nResizer[name]);
       }
     }
 
@@ -2154,16 +2344,23 @@ class AnnotationEditor {
     if (!this._editToolbar) {
       this.addEditToolbar().then(() => {
         if (this.div?.classList.contains("selectedEditor")) {
-          // The editor can have been unselected while we were waiting for the
-          // edit toolbar to be created, hence we want to be sure that this
-          // editor is still selected.
-          this._editToolbar?.show();
+          // Selection may have changed while the toolbar was being created.
+          this.#showEditToolbar();
         }
       });
       return;
     }
-    this._editToolbar?.show();
+    this.#showEditToolbar();
     this.#altText?.toggleAltTextBadge(false);
+  }
+
+  #showEditToolbar() {
+    this._editToolbar?.show();
+    if (this._uiManager._keepToolbarInPage) {
+      // Include the newly visible toolbar in the bounds.
+      this.fixAndSetPosition();
+      this._onTranslated();
+    }
   }
 
   focus() {
@@ -2306,7 +2503,7 @@ class AnnotationEditor {
 
   /**
    * Get the data to report to the telemetry when the editor is added.
-   * @returns {Object}
+   * @returns {object}
    */
   get telemetryInitialData() {
     return { action: "added" };
@@ -2314,7 +2511,7 @@ class AnnotationEditor {
 
   /**
    * The telemetry data to use when saving/printing.
-   * @returns {Object|null}
+   * @returns {object | null}
    */
   get telemetryFinalData() {
     return null;
@@ -2391,7 +2588,7 @@ class AnnotationEditor {
 
   /**
    * Render an annotation in the annotation layer.
-   * @param {Object} annotation
+   * @param {object} annotation
    * @returns {HTMLElement|null}
    */
   renderAnnotationElement(annotation) {

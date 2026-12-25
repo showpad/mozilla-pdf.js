@@ -21,7 +21,7 @@ import {
 } from "./draw_ops_view.js";
 import { OPS, TextLayer } from "pdfjs-lib";
 import { CanvasContextDetailsView } from "./canvas_context_details_view.js";
-import { DOMCanvasFactory } from "pdfjs/display/canvas_factory.js";
+import { DOMCanvasFactory } from "pdfjs/display/dom_canvas_factory.js";
 import { FontView } from "./font_view.js";
 import { SplitView } from "./split_view.js";
 
@@ -242,9 +242,7 @@ class PageView {
       _isTextExecOp: i => TEXT_EXEC_OP_IDS.has(this.#currentOpList?.fnArray[i]),
       // Returns the total number of ops in the current op list.
       _opCount: () => this.#currentOpList?.fnArray.length ?? 0,
-      create() {
-        return globalThis.StepperManager._active;
-      },
+      create: () => globalThis.StepperManager._active,
     };
 
     // Keep --dpr in sync so CSS can scale temp canvases correctly.
@@ -355,7 +353,9 @@ class PageView {
       destroy(canvasAndCtx) {
         const idx = this.#alive.findIndex(e => e.canvasAndCtx === canvasAndCtx);
         if (idx !== -1) {
-          this.#alive[idx].wrapper.remove();
+          const { wrapper, ctxLabel } = this.#alive[idx];
+          wrapper.remove();
+          gfxStateComp.removeContext(ctxLabel);
           this.#alive.splice(idx, 1);
         }
         super.destroy(canvasAndCtx);
@@ -393,7 +393,7 @@ class PageView {
         checker.className = "canvas-checker";
         checker.append(canvasAndCtx.canvas);
         wrapper.append(labelEl, checker);
-        const entry = { canvasAndCtx, wrapper, labelEl };
+        const entry = { canvasAndCtx, wrapper, labelEl, ctxLabel };
         this.#alive.push(entry);
         this.#attachWrapper(entry);
       }
@@ -482,7 +482,10 @@ class PageView {
     });
 
     this.#stepButton.addEventListener("click", () => {
-      globalThis.StepperManager._active?.stepNext();
+      if (globalThis.StepperManager._active) {
+        this.#gfxStateComp.freeze();
+        globalThis.StepperManager._active.stepNext();
+      }
     });
 
     this.#continueButton.addEventListener("click", () => {
@@ -580,9 +583,11 @@ class PageView {
       }
       if (e.key === "s") {
         e.preventDefault();
+        this.#gfxStateComp.freeze();
         stepper.stepNext();
       } else if (e.key === "c") {
         e.preventDefault();
+        this.#gfxStateComp.freeze();
         stepper.continueToBreakpoint();
       }
     });
@@ -639,21 +644,16 @@ class PageView {
     this.#textLayerEl = null;
   }
 
-  async #buildTextLayer(scale) {
+  async #buildTextLayer(viewport) {
     const container = document.createElement("div");
     container.className = "textLayer";
-    // --total-scale-factor is required by text_layer_builder.css to compute
-    // font sizes. setLayerDimensions (called inside TextLayer) consumes it but
-    // never sets it, so we must provide it here.
-    container.style.setProperty("--total-scale-factor", scale);
-    container.style.setProperty("--scale-round-x", "1px");
-    container.style.setProperty("--scale-round-y", "1px");
     document.getElementById("canvas-wrapper").append(container);
     this.#textLayerEl = container;
 
-    const viewport = this.#renderedPage.getViewport({ scale });
     const textLayer = new TextLayer({
-      textContentSource: this.#renderedPage.streamTextContent(),
+      textContentSource: this.#renderedPage.streamTextContent({
+        includeTextLayerFonts: true,
+      }),
       container,
       viewport,
     });
@@ -761,19 +761,19 @@ class PageView {
       oldCanvas.replaceWith(newCanvas);
     }
 
-    // In text-only mode, overlay the text layer on the finished canvas.
-    // If a layer already exists (e.g. after a zoom/resize), rescale it in place
-    // by updating the CSS variable and calling update() — no rebuild needed.
-    // If the filter is now off, discard any existing layer.
     if (this.#textFilter) {
+      const textViewport = viewport.clone({ scale });
+      document
+        .getElementById("canvas-wrapper")
+        .style.setProperty(
+          "--total-scale-factor",
+          scale * textViewport.userUnit
+        );
       if (this.#textLayerInstance) {
-        this.#textLayerEl.style.setProperty("--total-scale-factor", scale);
-        this.#textLayerInstance.update({
-          viewport: this.#renderedPage.getViewport({ scale }),
-        });
+        this.#textLayerInstance.update({ viewport: textViewport });
         this.#textLayerEl.style.visibility = "";
       } else {
-        await this.#buildTextLayer(scale);
+        await this.#buildTextLayer(textViewport);
       }
     } else {
       this.#cancelTextLayer();

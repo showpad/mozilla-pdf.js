@@ -15,7 +15,7 @@
 
 /** @typedef {import("../src/display/api").PDFPageProxy} PDFPageProxy */
 // eslint-disable-next-line max-len
-/** @typedef {import("../src/display/display_utils").PageViewport} PageViewport */
+/** @typedef {import("../src/display/page_viewport").PageViewport} PageViewport */
 // eslint-disable-next-line max-len
 /** @typedef {import("../src/display/text_layer_images.js").TextLayerImages} TextLayerImages */
 /** @typedef {import("./text_highlighter").TextHighlighter} TextHighlighter */
@@ -26,21 +26,21 @@ import { normalizeUnicode, stopEvent, TextLayer } from "pdfjs-lib";
 import { removeNullCharacters } from "./ui_utils.js";
 
 /**
- * @typedef {Object} TextLayerBuilderOptions
+ * @typedef {object} TextLayerBuilderOptions
  * @property {PDFPageProxy} pdfPage
  * @property {TextHighlighter} [highlighter] - Optional object that will handle
  *   highlighting text from the find controller.
  * @property {TextAccessibilityManager} [accessibilityManager]
  * @property {boolean} [enablePermissions]
- * @property {function} [onAppend]
+ * @property {Function} [onAppend]
  * @property {AbortSignal} [abortSignal]
  */
 
 /**
- * @typedef {Object} TextLayerBuilderRenderOptions
+ * @typedef {object} TextLayerBuilderRenderOptions
  * @property {PageViewport} viewport
  * @property {TextLayerImages} images
- * @property {Object} [textContentParams]
+ * @property {object} [textContentParams]
  */
 
 /**
@@ -55,13 +55,15 @@ class TextLayerBuilder {
 
   #onAppend = null;
 
+  #removeOwnSelectionListener = null;
+
   #renderingDone = false;
 
   #textLayer = null;
 
   static #textLayers = new Map();
 
-  static #selectionChangeAbortController = null;
+  static #selectionChangeAC = null;
 
   /**
    * @param {TextLayerBuilderOptions} options
@@ -84,6 +86,9 @@ class TextLayerBuilder {
     this.div = document.createElement("div");
     this.div.tabIndex = 0;
     this.div.className = "textLayer";
+    if (pdfPage.loadingParams.debugTextLayerFonts) {
+      this.div.classList.add("debugFonts");
+    }
   }
 
   /**
@@ -95,7 +100,6 @@ class TextLayerBuilder {
     if (this.#renderingDone && this.#textLayer) {
       this.#textLayer.update({
         viewport,
-        onBefore: this.hide.bind(this),
       });
       this.show();
       return;
@@ -103,12 +107,10 @@ class TextLayerBuilder {
 
     this.cancel();
     this.#textLayer = new TextLayer({
-      textContentSource: this.pdfPage.streamTextContent(
-        textContentParams || {
-          includeMarkedContent: true,
-          disableNormalization: true,
-        }
-      ),
+      textContentSource: this.pdfPage.streamTextContent({
+        includeTextLayerFonts: true,
+        ...(textContentParams || { enableNormalization: false }),
+      }),
       images,
       container: this.div,
       viewport,
@@ -125,7 +127,7 @@ class TextLayerBuilder {
     endOfContent.className = "endOfContent";
     this.div.append(endOfContent);
 
-    this.#bindMouse(endOfContent);
+    this.#bindSelectionEvents(endOfContent);
     // Ensure that the textLayer is appended to the DOM *before* handling
     // e.g. a pending search operation.
     this.#onAppend?.(this.div);
@@ -155,29 +157,21 @@ class TextLayerBuilder {
   cancel() {
     this.#textLayer?.cancel();
     this.#textLayer = null;
+    this.#renderingDone = false;
+    this.div.replaceChildren();
 
     this.highlighter?.disable();
     this.accessibilityManager?.disable();
-    TextLayerBuilder.#removeGlobalSelectionListener(this.div);
+    this.#removeOwnSelectionListener?.();
   }
 
-  /**
-   * Improves text selection by adding an additional div where the mouse was
-   * clicked. This reduces flickering of the content if the mouse is slowly
-   * dragged up or down.
-   */
-  #bindMouse(end) {
-    const { div } = this;
+  #bindSelectionEvents(end) {
     const abortSignal = this.#abortSignal;
-    const opts = abortSignal ? { signal: abortSignal } : null;
+    if (abortSignal?.aborted) {
+      return;
+    }
 
-    div.addEventListener(
-      "mousedown",
-      () => {
-        div.classList.add("selecting");
-      },
-      opts
-    );
+    const { div } = this;
 
     div.addEventListener(
       "copy",
@@ -191,34 +185,39 @@ class TextLayerBuilder {
         }
         stopEvent(event);
       },
-      opts
+      abortSignal ? { signal: abortSignal } : null
     );
 
     TextLayerBuilder.#textLayers.set(div, end);
-    TextLayerBuilder.#enableGlobalSelectionListener(abortSignal);
+    TextLayerBuilder.#enableGlobalSelectionListener();
+
+    if (!this.#removeOwnSelectionListener) {
+      const onAbort = () => {
+        this.#removeOwnSelectionListener = null;
+        abortSignal?.removeEventListener("abort", onAbort);
+        TextLayerBuilder.#removeGlobalSelectionListener(div);
+      };
+      abortSignal?.addEventListener("abort", onAbort);
+      this.#removeOwnSelectionListener = onAbort;
+    }
   }
 
   static #removeGlobalSelectionListener(textLayerDiv) {
     this.#textLayers.delete(textLayerDiv);
 
     if (this.#textLayers.size === 0) {
-      this.#selectionChangeAbortController?.abort();
-      this.#selectionChangeAbortController = null;
+      this.#selectionChangeAC?.abort();
+      this.#selectionChangeAC = null;
     }
   }
 
-  static #enableGlobalSelectionListener(globalAbortSignal) {
-    if (this.#selectionChangeAbortController) {
+  static #enableGlobalSelectionListener() {
+    if (this.#selectionChangeAC) {
       // document-level event listeners already installed
       return;
     }
-    this.#selectionChangeAbortController = new AbortController();
-    const signal = globalAbortSignal
-      ? AbortSignal.any([
-          this.#selectionChangeAbortController.signal,
-          globalAbortSignal,
-        ])
-      : this.#selectionChangeAbortController.signal;
+    this.#selectionChangeAC = new AbortController();
+    const options = { signal: this.#selectionChangeAC.signal };
 
     const reset = (end, textLayer) => {
       if (typeof PDFJSDev === "undefined" || !PDFJSDev.test("MOZCENTRAL")) {
@@ -230,29 +229,31 @@ class TextLayerBuilder {
     };
 
     let isPointerDown = false;
+    // A mousedown listener on the text layer makes Firefox expose a click
+    // action on every descendant to assistive technology.
     document.addEventListener(
       "pointerdown",
-      () => {
+      ({ defaultPrevented, pointerType, target }) => {
         isPointerDown = true;
+        // Touch selections are handled by selectionchange.
+        if (defaultPrevented || pointerType === "touch") {
+          return;
+        }
+        const layer = target.closest?.(".textLayer");
+        if (this.#textLayers.has(layer)) {
+          layer.classList.add("selecting");
+        }
       },
-      { signal }
+      options
     );
-    document.addEventListener(
-      "pointerup",
-      () => {
-        isPointerDown = false;
-        this.#textLayers.forEach(reset);
-      },
-      { signal }
-    );
-    window.addEventListener(
-      "blur",
-      () => {
-        isPointerDown = false;
-        this.#textLayers.forEach(reset);
-      },
-      { signal }
-    );
+
+    const endSelection = () => {
+      isPointerDown = false;
+      this.#textLayers.forEach(reset);
+    };
+    document.addEventListener("pointerup", endSelection, options);
+    document.addEventListener("pointercancel", endSelection, options);
+    window.addEventListener("blur", endSelection, options);
     document.addEventListener(
       "keyup",
       () => {
@@ -260,12 +261,12 @@ class TextLayerBuilder {
           this.#textLayers.forEach(reset);
         }
       },
-      { signal }
+      options
     );
 
     if (typeof PDFJSDev === "undefined" || !PDFJSDev.test("MOZCENTRAL")) {
       // eslint-disable-next-line no-var
-      var isFirefox, prevRange;
+      var isFirefoxOrModernChromium, prevRange;
     }
 
     document.addEventListener(
@@ -284,6 +285,13 @@ class TextLayerBuilder {
         const activeTextLayers = new Set();
         for (let i = 0; i < selection.rangeCount; i++) {
           const range = selection.getRangeAt(i);
+          if (range.collapsed && !isPointerDown) {
+            // A click's selectionchange can arrive after pointerup and restore
+            // the selecting class. Ignore its collapsed range.
+            // Keep non-collapsed ranges: Firefox selection caret drags can
+            // change them without dispatching pointerdown.
+            continue;
+          }
           for (const textLayerDiv of this.#textLayers.keys()) {
             if (
               !activeTextLayers.has(textLayerDiv) &&
@@ -305,22 +313,38 @@ class TextLayerBuilder {
         if (typeof PDFJSDev !== "undefined" && PDFJSDev.test("MOZCENTRAL")) {
           return;
         }
-        if (typeof PDFJSDev === "undefined" || !PDFJSDev.test("CHROME")) {
-          isFirefox ??=
-            getComputedStyle(
-              this.#textLayers.values().next().value
-            ).getPropertyValue("-moz-user-select") === "none";
+        if (isFirefoxOrModernChromium === undefined) {
+          if (typeof PDFJSDev === "undefined" || !PDFJSDev.test("CHROME")) {
+            isFirefoxOrModernChromium =
+              getComputedStyle(
+                this.#textLayers.values().next().value
+              ).getPropertyValue("-moz-user-select") === "none";
+          }
+          if (
+            (typeof PDFJSDev !== "undefined" && PDFJSDev.test("CHROME")) ||
+            !isFirefoxOrModernChromium
+          ) {
+            // navigator.userAgentData is only available in secure contexts
+            const chromiumVersion = navigator.userAgentData
+              ? navigator.userAgentData.brands.find(
+                  ({ brand }) => brand === "Chromium"
+                )?.version
+              : /\bChrome\/(\d+)\b/.exec(navigator.userAgent)?.[1];
 
-          if (isFirefox) {
-            return;
+            isFirefoxOrModernChromium =
+              !!chromiumVersion && parseInt(chromiumVersion, 10) >= 148;
           }
         }
-        // In non-Firefox browsers, when hovering over an empty space (thus,
-        // on .endOfContent), the selection will expand to cover all the
-        // text between the current selection and .endOfContent. By moving
-        // .endOfContent to right after (or before, depending on which side
-        // of the selection the user is moving), we limit the selection jump
-        // to at most cover the enteirety of the <span> where the selection
+        if (isFirefoxOrModernChromium) {
+          return;
+        }
+
+        // In browsers other than Firefox or Chromium 148+, when hovering over
+        // an empty space (thus, on .endOfContent), the selection will expand to
+        // cover all the text between the current selection and .endOfContent.
+        // By moving .endOfContent to right after (or before, depending on which
+        // side of the selection the user is moving), we limit the selection
+        // jump to at most cover the entirety of the <span> where the selection
         // is being modified.
         const range = selection.getRangeAt(0);
         const modifyStart =
@@ -357,7 +381,7 @@ class TextLayerBuilder {
 
         prevRange = range.cloneRange();
       },
-      { signal }
+      options
     );
   }
 }

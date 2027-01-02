@@ -14,34 +14,30 @@
  */
 
 import { DecodeStream } from "./decode_stream.js";
+import { isName } from "./primitives.js";
+import { normalizeStreamFilterKeys } from "./core_utils.js";
 
 const chunkSize = 512;
 
 class DecryptStream extends DecodeStream {
+  #nextChunk = null;
+
   constructor(str, maybeLength, decrypt) {
     super(maybeLength);
 
     this.stream = str;
     this.dict = str.dict;
     this.decrypt = decrypt;
-    this.nextChunk = null;
-    this.initialized = false;
   }
 
   readBlock() {
-    let chunk;
-    if (this.initialized) {
-      chunk = this.nextChunk;
-    } else {
-      chunk = this.stream.getBytes(chunkSize);
-      this.initialized = true;
-    }
-    if (!chunk?.length) {
+    let chunk = this.#nextChunk ?? this.stream.getBytes(chunkSize);
+    if (!chunk.length) {
       this.eof = true;
       return;
     }
-    this.nextChunk = this.stream.getBytes(chunkSize);
-    const hasMoreData = this.nextChunk?.length > 0;
+    this.#nextChunk = this.stream.getBytes(chunkSize);
+    const hasMoreData = this.#nextChunk.length > 0;
 
     const decrypt = this.decrypt;
     chunk = decrypt(chunk, !hasMoreData);
@@ -54,7 +50,26 @@ class DecryptStream extends DecodeStream {
   }
 
   getOriginalStream() {
-    return this;
+    const filters = this.dict?.getArray("F", "Filter");
+    const cryptIndex = Array.isArray(filters)
+      ? filters.findLastIndex(f => isName(f, "Crypt"))
+      : -1;
+    if (cryptIndex <= 0) {
+      return this;
+    }
+
+    // The bytes in this stream have already passed through every filter
+    // preceding /Crypt. Keep only the filters that describe those bytes.
+    const stream = this.clone();
+    const { dict } = stream;
+    normalizeStreamFilterKeys(dict, filters.slice(cryptIndex));
+    const params = dict.get("DecodeParms");
+    if (Array.isArray(params)) {
+      dict.set("DecodeParms", params.slice(cryptIndex));
+    } else {
+      dict.delete("DecodeParms");
+    }
+    return stream;
   }
 }
 

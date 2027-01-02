@@ -13,12 +13,13 @@
  * limitations under the License.
  */
 
-import { bytesToString, info, warn } from "../shared/util.js";
-import { Dict, isName, Name, Ref } from "./primitives.js";
+import { bytesToString, info, noopFn, warn } from "../shared/util.js";
+import { Dict, isDict, isName, isRefsEqual, Name, Ref } from "./primitives.js";
 import {
   escapePDFName,
   escapeString,
   getSizeInBytes,
+  normalizeStreamFilterKeys,
   parseXFAPath,
 } from "./core_utils.js";
 import { SimpleDOMNode, SimpleXMLParser } from "./xml_parser.js";
@@ -26,17 +27,8 @@ import { Stream, StringStream } from "./stream.js";
 import { BaseStream } from "./base_stream.js";
 import { calculateMD5 } from "./calculate_md5.js";
 
-async function writeObject(
-  ref,
-  obj,
-  buffer,
-  { encrypt = null, encryptRef = null }
-) {
-  // Avoid to encrypt the encrypt dictionary.
-  const transform =
-    encrypt && encryptRef !== ref
-      ? encrypt.createCipherTransform(ref.num, ref.gen)
-      : null;
+async function writeObject(ref, obj, buffer, encrypt = null) {
+  const transform = encrypt?.createCipherTransform(ref.num, ref.gen);
   buffer.push(`${ref.num} ${ref.gen} obj\n`);
   await writeValue(obj, buffer, transform);
   buffer.push("\nendobj\n");
@@ -52,26 +44,78 @@ async function writeDict(dict, buffer, transform) {
 }
 
 async function writeStream(stream, buffer, transform) {
-  stream = stream.getOriginalStream();
-  stream.reset();
+  stream = stream.getOriginalStream().clone();
   let bytes = stream.getBytes();
   const { dict } = stream;
 
-  const [filter, params] = await Promise.all([
+  normalizeStreamFilterKeys(dict, await dict.getAsync("F"));
+  if (bytes.length === 0) {
+    // There's nothing to decode.
+    dict.delete("Filter");
+    dict.delete("DecodeParms");
+  }
+  let [filter, params] = await Promise.all([
     dict.getAsync("Filter"),
     dict.getAsync("DecodeParms"),
   ]);
+  const fetchIfRefAsync = value => dict.xref?.fetchIfRefAsync(value) ?? value;
+  const filters = Array.isArray(filter)
+    ? await Promise.all(filter.map(fetchIfRefAsync))
+    : [filter];
 
-  const filterZero = Array.isArray(filter)
-    ? await dict.xref.fetchIfRefAsync(filter[0])
-    : filter;
-  const isFilterZeroFlateDecode = isName(filterZero, "FlateDecode");
+  // /Crypt overrides the stream defaults (ISO 32000-1, 7.6.5).
+  let cryptFilterName = null;
+  const cryptFilterIndex = filters.findIndex(f => isName(f, "Crypt"));
+  if (cryptFilterIndex !== -1) {
+    if (transform) {
+      const cryptParams = Array.isArray(params)
+        ? await fetchIfRefAsync(params[cryptFilterIndex])
+        : params;
+      const name = cryptParams instanceof Dict ? cryptParams.get("Name") : null;
+      cryptFilterName = name instanceof Name ? name : Name.get("Identity");
+    } else {
+      // Drop /Crypt: getOriginalStream() returns decrypted bytes.
+      filters.splice(cryptFilterIndex, 1);
+      if (filters.length === 0) {
+        filter = params = undefined;
+        dict.delete("Filter");
+        dict.delete("DecodeParms");
+      } else {
+        filter = filter.toSpliced(cryptFilterIndex, 1);
+        dict.set("Filter", filter);
+        if (Array.isArray(params)) {
+          params = params.toSpliced(cryptFilterIndex, 1);
+          dict.set("DecodeParms", params);
+        }
+      }
+    }
+  }
+
+  const filterZero = filters[0];
+
+  // These filters already compress the data, so we shouldn't try to compress it
+  // again.
+  const isFilterZeroCompressed =
+    isName(filterZero, "FlateDecode") ||
+    isName(filterZero, "DCTDecode") ||
+    isName(filterZero, "JPXDecode") ||
+    isName(filterZero, "JBIG2Decode") ||
+    isName(filterZero, "CCITTFaxDecode") ||
+    isName(filterZero, "LZWDecode") ||
+    isName(filterZero, "BrotliDecode");
 
   // If the string is too small there is no real benefit in compressing it.
   // The number 256 is arbitrary, but it should be reasonable.
   const MIN_LENGTH_FOR_COMPRESSING = 256;
 
-  if (bytes.length >= MIN_LENGTH_FOR_COMPRESSING && !isFilterZeroFlateDecode) {
+  if (
+    !isFilterZeroCompressed &&
+    // /Crypt must come first (ISO 32000-1, 7.4.10).
+    !cryptFilterName &&
+    // Preserve plaintext metadata (ISO 32000-1, 14.3.2, note 2).
+    !isDict(dict, "Metadata") &&
+    bytes.length >= MIN_LENGTH_FOR_COMPRESSING
+  ) {
     try {
       const cs = new CompressionStream("deflate");
       const writer = cs.writable.getWriter();
@@ -82,29 +126,15 @@ async function writeStream(stream, buffer, transform) {
           await writer.ready;
           await writer.close();
         })
-        .catch(() => {});
+        .catch(noopFn);
 
       // Response::text doesn't return the correct data.
       bytes = await new Response(cs.readable).bytes();
 
-      let newFilter, newParams;
-      if (!filter) {
-        newFilter = Name.get("FlateDecode");
-      } else if (!isFilterZeroFlateDecode) {
-        newFilter = Array.isArray(filter)
-          ? [Name.get("FlateDecode"), ...filter]
-          : [Name.get("FlateDecode"), filter];
-        if (params) {
-          newParams = Array.isArray(params)
-            ? [null, ...params]
-            : [null, params];
-        }
-      }
-      if (newFilter) {
-        dict.set("Filter", newFilter);
-      }
-      if (newParams) {
-        dict.set("DecodeParms", newParams);
+      const flate = Name.get("FlateDecode");
+      dict.set("Filter", filter ? [flate].concat(filter) : flate);
+      if (filter && params) {
+        dict.set("DecodeParms", [null].concat(params));
       }
     } catch (ex) {
       info(`writeStream - cannot compress data: "${ex}".`);
@@ -113,7 +143,7 @@ async function writeStream(stream, buffer, transform) {
 
   let string = bytesToString(bytes);
   if (transform) {
-    string = transform.encryptString(string);
+    string = transform.encryptStream(string, dict, cryptFilterName);
   }
 
   dict.set("Length", string.length);
@@ -130,6 +160,31 @@ async function writeArray(array, buffer, transform) {
     }
   }
   buffer.push("]");
+}
+
+// The exponential notation isn't valid in a PDF, hence a number is always
+// written with all its digits.
+function numberToPDFString(value) {
+  // `toFixed` uses the exponential notation from 1e21 on, so such a number is
+  // written thanks to BigInt: it's necessarily an integer, and `isInteger` also
+  // rules out NaN and ±Infinity for which BigInt would throw.
+  if (Number.isInteger(value) && Math.abs(value) >= 1e21) {
+    return BigInt(value).toString();
+  }
+
+  // Below that limit `toFixed(10)` never uses the exponential notation (unlike
+  // `toString` which uses it under 1e-6) and it rounds the value: it always
+  // adds 10 decimals, hence scan them backwards to remove the trailing zeros,
+  // and then the dot itself when none of the decimals is left.
+  const str = value.toFixed(10);
+  let end = str.length;
+  while (str[end - 1] === "0") {
+    end--;
+  }
+  if (str[end - 1] === ".") {
+    end--;
+  }
+  return str.slice(0, end);
 }
 
 async function writeValue(value, buffer, transform) {
@@ -149,7 +204,7 @@ async function writeValue(value, buffer, transform) {
     // matrices (e.g. [0.000008 0 0 0.000008 0 0]).
     // The numbers must be "rounded" only when pdf.js is producing them and the
     // current transformation matrix is well known.
-    buffer.push(value.toString());
+    buffer.push(numberToPDFString(value));
   } else if (typeof value === "boolean") {
     buffer.push(value.toString());
   } else if (value instanceof Dict) {
@@ -206,7 +261,7 @@ function writeXFADataForAcroform(str, changes) {
       continue;
     }
     const { path, value } = xfa;
-    if (!path) {
+    if (!path || value === null) {
       continue;
     }
     const nodePath = parseXFAPath(path);
@@ -273,8 +328,7 @@ function updateXFA({ xfaData, xfaDatasetsRef, changes, xref }) {
     const datasets = xref.fetchIfRef(xfaDatasetsRef);
     xfaData = writeXFADataForAcroform(datasets.getString(), changes);
   }
-  const xfaDataStream = new StringStream(xfaData);
-  xfaDataStream.dict = new Dict(xref);
+  const xfaDataStream = new StringStream(xfaData, new Dict(xref));
   xfaDataStream.dict.setIfName("Type", "EmbeddedFile");
 
   changes.put(xfaDatasetsRef, {
@@ -375,7 +429,7 @@ async function getXRefStreamTable(
     offset = writeInt(gen, sizes[2], offset, data);
   }
 
-  await writeObject(xrefInfo.newRef, stream, buffer, {});
+  await writeObject(xrefInfo.newRef, stream, buffer);
   buffer.push("startxref\n", baseOffset.toString(), "\n%%EOF\n");
 }
 
@@ -404,7 +458,7 @@ function getTrailerDict(xrefInfo, changes, useXrefStream) {
   return newXref;
 }
 
-async function writeChanges(changes, xref, buffer = []) {
+async function writeChanges(changes, { encrypt, encryptRef }, buffer = []) {
   const newRefs = [];
   for (const [ref, { data, objStreamRef, index }] of changes.items()) {
     if (objStreamRef) {
@@ -415,7 +469,10 @@ async function writeChanges(changes, xref, buffer = []) {
       newRefs.push({ ref, data });
       continue;
     }
-    await writeObject(ref, data, buffer, xref);
+    // Ref instances can change after cache cleanup.
+    const isEncryptDict =
+      encryptRef instanceof Ref && isRefsEqual(ref, encryptRef);
+    await writeObject(ref, data, buffer, isEncryptDict ? null : encrypt);
     newRefs.push({ ref, data: buffer.join("") });
     buffer.length = 0;
   }
@@ -458,7 +515,11 @@ async function incrementalUpdate({
 
   const newXref = getTrailerDict(xrefInfo, changes, useXrefStream);
   const buffer = [];
-  const newRefs = await writeChanges(changes, xref, buffer);
+  const newRefs = await writeChanges(
+    changes,
+    { encrypt: xref?.encrypt, encryptRef: xrefInfo.encryptRef },
+    buffer
+  );
   let baseOffset = originalData.length;
   const lastByte = originalData.at(-1);
   if (lastByte !== /* \n */ 0x0a && lastByte !== /* \r */ 0x0d) {
@@ -493,4 +554,11 @@ async function incrementalUpdate({
   return array;
 }
 
-export { incrementalUpdate, writeChanges, writeDict, writeObject, writeValue };
+export {
+  incrementalUpdate,
+  numberToPDFString,
+  writeChanges,
+  writeDict,
+  writeObject,
+  writeValue,
+};

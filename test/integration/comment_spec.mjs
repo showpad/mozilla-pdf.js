@@ -34,7 +34,9 @@ import {
   waitAndClick,
   waitForBrowserTrip,
   waitForSerialized,
+  waitForTextToBe,
   waitForTimeout,
+  waitForTooltipToBe,
 } from "./test_utils.mjs";
 
 const switchToHighlight = switchToEditor.bind(null, "Highlight");
@@ -47,14 +49,10 @@ const editComment = async (page, editorSelector, comment) => {
   await waitAndClick(page, commentButtonSelector);
 
   const textInputSelector = "#commentManagerTextInput";
-  await page.waitForSelector(textInputSelector, {
-    visible: true,
-  });
+  await page.waitForSelector(textInputSelector, { visible: true });
   await page.type(textInputSelector, comment);
   await waitAndClick(page, "#commentManagerSaveButton");
-  await page.waitForSelector("#commentManagerDialog", {
-    visible: false,
-  });
+  await page.waitForSelector("#commentManagerDialog", { visible: false });
 };
 
 describe("Comment", () => {
@@ -275,32 +273,18 @@ describe("Comment", () => {
 
           let commentButtonSelector = `${getEditorSelector(0)} button.comment`;
           await page.waitForSelector(commentButtonSelector, { visible: true });
-          let title = await page.evaluate(
-            selector => document.querySelector(selector).title,
-            commentButtonSelector
-          );
-          expect(title).withContext(`In ${browserName}`).toEqual("Add comment");
+          await waitForTooltipToBe(page, commentButtonSelector, "Add comment");
           await page.click(commentButtonSelector);
 
           const textInputSelector = "#commentManagerTextInput";
-          await page.waitForSelector(textInputSelector, {
-            visible: true,
-          });
+          await page.waitForSelector(textInputSelector, { visible: true });
           await page.type(textInputSelector, "Hello world!");
 
           await page.click("#commentManagerSaveButton");
 
           commentButtonSelector = `${getEditorSelector(0)} button.annotationCommentButton`;
-          await page.waitForSelector(commentButtonSelector, {
-            visible: true,
-          });
-          title = await page.evaluate(selector => {
-            const button = document.querySelector(selector);
-            return button.title;
-          }, commentButtonSelector);
-          expect(title)
-            .withContext(`In ${browserName}`)
-            .toEqual("Show comment");
+          await page.waitForSelector(commentButtonSelector, { visible: true });
+          await waitForTooltipToBe(page, commentButtonSelector, "Show comment");
         })
       );
     });
@@ -319,32 +303,26 @@ describe("Comment", () => {
           await page.waitForSelector(buttonSelector, { visible: true });
           await page.hover(buttonSelector);
           const popupSelector = "#commentPopup";
-          await page.waitForSelector(popupSelector, {
-            visible: true,
-          });
-          let popupText = await page.evaluate(
-            selector => document.querySelector(selector).textContent,
-            `${popupSelector} .commentPopupText`
+          await page.waitForSelector(popupSelector, { visible: true });
+          await waitForTextToBe(
+            page,
+            `${popupSelector} .commentPopupText`,
+            comment
           );
-          expect(popupText).withContext(`In ${browserName}`).toEqual(comment);
 
           await page.hover("#editorHighlightButton");
           await switchToHighlight(page, /* disable = */ true);
 
           buttonSelector = ".annotationLayer .annotationCommentButton";
-          await page.waitForSelector(buttonSelector, {
-            visible: true,
-          });
+          await page.waitForSelector(buttonSelector, { visible: true });
           await page.hover(buttonSelector);
 
-          await page.waitForSelector(popupSelector, {
-            visible: true,
-          });
-          popupText = await page.evaluate(
-            selector => document.querySelector(selector).textContent,
-            `${popupSelector} .commentPopupText`
+          await page.waitForSelector(popupSelector, { visible: true });
+          await waitForTextToBe(
+            page,
+            `${popupSelector} .commentPopupText`,
+            comment
           );
-          expect(popupText).withContext(`In ${browserName}`).toEqual(comment);
         })
       );
     });
@@ -360,9 +338,7 @@ describe("Comment", () => {
 
           await switchToHighlight(page, /* disable = */ true);
           const buttonSelector = ".annotationLayer .annotationCommentButton";
-          await page.waitForSelector(buttonSelector, {
-            visible: true,
-          });
+          await page.waitForSelector(buttonSelector, { visible: true });
 
           await switchToHighlight(page);
           await selectEditor(page, editorSelector);
@@ -420,9 +396,7 @@ describe("Comment", () => {
           await waitAndClick(page, commentButtonSelector);
 
           const textInputSelector = "#commentManagerTextInput";
-          await page.waitForSelector(textInputSelector, {
-            visible: true,
-          });
+          await page.waitForSelector(textInputSelector, { visible: true });
           await page.type(textInputSelector, "Hello world!");
 
           await page.click("#commentManagerSaveButton");
@@ -483,9 +457,7 @@ describe("Comment", () => {
           await waitAndClick(page, editButtonSelector);
 
           const textInputSelector = "#commentManagerTextInput";
-          await page.waitForSelector(textInputSelector, {
-            visible: true,
-          });
+          await page.waitForSelector(textInputSelector, { visible: true });
           await page.type(textInputSelector, "Hello world!");
 
           handle = await createPromise(page, resolve => {
@@ -537,7 +509,11 @@ describe("Comment", () => {
             await page.mouse.down();
 
             const steps = 20;
-            await page.mouse.move(startX - extraWidth, startY, { steps });
+            for (let i = 1; i <= steps; i++) {
+              const x = Math.round(startX - (extraWidth * i) / steps);
+              await page.mouse.move(x, startY);
+              await waitForBrowserTrip(page);
+            }
             await page.mouse.up();
 
             const rectAfter = await getRect(page, sidebarSelector);
@@ -571,10 +547,10 @@ describe("Comment", () => {
             const rect = await getRect(page, sidebarSelector);
             const arrowKey = extraWidth > 0 ? "ArrowLeft" : "ArrowRight";
             for (let i = 0; i < Math.abs(extraWidth); i++) {
-              await waitForBrowserTrip(page);
               await kbModifierDown(page);
               await page.keyboard.press(arrowKey);
               await kbModifierUp(page);
+              await waitForBrowserTrip(page);
             }
 
             const rectAfter = await getRect(page, sidebarSelector);
@@ -592,6 +568,7 @@ describe("Comment", () => {
             const arrowKey = extraWidth > 0 ? "ArrowLeft" : "ArrowRight";
             for (let i = 0; i < Math.abs(extraWidth); i++) {
               await page.keyboard.press(arrowKey);
+              await waitForBrowserTrip(page);
             }
 
             const rectAfter = await getRect(page, sidebarSelector);
@@ -616,8 +593,9 @@ describe("Comment", () => {
               Array.from(
                 document.querySelectorAll(
                   `#editorCommentParamsToolbar ul > li > time`
-                )
-              ).map(time => new Date(time.getAttribute("datetime")))
+                ),
+                time => new Date(time.getAttribute("datetime"))
+              )
             );
             for (let i = 0; i < dates.length - 1; i++) {
               expect(dates[i])
@@ -635,9 +613,7 @@ describe("Comment", () => {
           await waitAndClick(page, commentButtonSelector);
 
           const textInputSelector = "#commentManagerTextInput";
-          await page.waitForSelector(textInputSelector, {
-            visible: true,
-          });
+          await page.waitForSelector(textInputSelector, { visible: true });
           await page.type(textInputSelector, "Hello world!");
           await page.click("#commentManagerSaveButton");
           await waitForSerialized(page, 1);
@@ -658,17 +634,11 @@ describe("Comment", () => {
           await waitAndClick(page, firstElementSelector);
           const popupSelector = "#commentPopup";
           await page.waitForSelector(popupSelector, { visible: true });
-          const popupTextSelector = `${popupSelector} .commentPopupText`;
-          await page.waitForSelector(popupTextSelector, {
-            visible: true,
-          });
-          const popupText = await page.evaluate(
-            selector => document.querySelector(selector).textContent,
-            popupTextSelector
+          await waitForTextToBe(
+            page,
+            `${popupSelector} .commentPopupText`,
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
           );
-          expect(popupText)
-            .withContext(`In ${browserName}`)
-            .toEqual("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
 
           // Click again to unselect the comment.
           await waitAndClick(page, firstElementSelector);
@@ -800,7 +770,7 @@ describe("Comment", () => {
           const sectionIds = await page.evaluate(() =>
             [
               ...document.querySelectorAll(
-                ".page[data-page-number='1'] .annotationLayer > section:not(.popupAnnotation)"
+                ".page[data-page-number='1'] .annotationLayer section:not(.popupAnnotation)"
               ),
             ].map(el => el.id.split("_").pop())
           );
@@ -907,7 +877,7 @@ describe("Comment", () => {
               ),
             editorSelector
           );
-          expect(hasCommentButton).withContext(`In ${browserName}`).toBe(false);
+          expect(hasCommentButton).withContext(`In ${browserName}`).toBeFalse();
         })
       );
     });
@@ -940,9 +910,7 @@ describe("Comment", () => {
           await waitAndClick(page, editButtonSelector);
 
           const textInputSelector = "#commentManagerTextInput";
-          await page.waitForSelector(textInputSelector, {
-            visible: true,
-          });
+          await page.waitForSelector(textInputSelector, { visible: true });
           await clearInput(page, textInputSelector, true);
           const comment = "Comment saved using CTRL+Enter";
           await page.type(textInputSelector, comment);
@@ -957,15 +925,12 @@ describe("Comment", () => {
           });
 
           await page.hover(commentButtonSelector);
-          await page.waitForSelector(commentPopupSelector, {
-            visible: true,
-          });
-          const popupTextSelector = `${commentPopupSelector} .commentPopupText`;
-          const popupText = await page.evaluate(
-            selector => document.querySelector(selector).textContent,
-            popupTextSelector
+          await page.waitForSelector(commentPopupSelector, { visible: true });
+          await waitForTextToBe(
+            page,
+            `${commentPopupSelector} .commentPopupText`,
+            comment
           );
-          expect(popupText).withContext(`In ${browserName}`).toEqual(comment);
         })
       );
     });
@@ -1005,6 +970,8 @@ describe("Comment", () => {
 
           await page.waitForSelector("#commentPopup", { visible: true });
 
+          // Wait for Fluent to translate the popup.
+          await waitForBrowserTrip(page);
           // Capture the date before deletion
           const dateBefore = await page.evaluate(
             () =>
@@ -1023,13 +990,14 @@ describe("Comment", () => {
           // Check that the comment is restored by hovering to show the popup
           await page.hover(`${editorSelector} .annotationCommentButton`);
           await page.waitForSelector("#commentPopup", { visible: true });
-          const popupText = await page.evaluate(
-            () =>
-              document.querySelector("#commentPopup .commentPopupText")
-                ?.textContent
+          await waitForTextToBe(
+            page,
+            "#commentPopup .commentPopupText",
+            comment
           );
-          expect(popupText).withContext(`In ${browserName}`).toEqual(comment);
 
+          // Wait for Fluent to translate the popup.
+          await waitForBrowserTrip(page);
           // Check that the date is preserved
           const dateAfter = await page.evaluate(
             () =>
@@ -1059,21 +1027,11 @@ describe("Comment", () => {
 
           await page.waitForSelector("#commentPopup", { visible: true });
           await waitAndClick(page, "button.commentPopupDelete");
-
-          await page.waitForFunction(() => {
-            const messageElement = document.querySelector(
-              "#editorUndoBarMessage"
-            );
-            return messageElement && messageElement.textContent.trim() !== "";
-          });
-          const message = await page.waitForSelector("#editorUndoBarMessage");
-          const messageText = await page.evaluate(
-            el => el.textContent,
-            message
+          await waitForTextToBe(
+            page,
+            "#editorUndoBarMessage",
+            "Comment removed"
           );
-          expect(messageText)
-            .withContext(`In ${browserName}`)
-            .toContain("Comment removed");
         })
       );
     });
@@ -1131,12 +1089,11 @@ describe("Comment", () => {
           // Check that the comment is restored by hovering to show the popup
           await page.hover(`${editorSelector} .annotationCommentButton`);
           await page.waitForSelector("#commentPopup", { visible: true });
-          const popupText = await page.evaluate(
-            () =>
-              document.querySelector("#commentPopup .commentPopupText")
-                ?.textContent
+          await waitForTextToBe(
+            page,
+            "#commentPopup .commentPopupText",
+            comment
           );
-          expect(popupText).withContext(`In ${browserName}`).toEqual(comment);
         })
       );
     });

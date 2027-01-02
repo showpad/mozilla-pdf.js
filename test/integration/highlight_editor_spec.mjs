@@ -16,6 +16,7 @@
 import {
   awaitPromise,
   closePages,
+  FSI,
   getAnnotationSelector,
   getEditorSelector,
   getFirstSerialized,
@@ -31,6 +32,7 @@ import {
   kbSave,
   kbUndo,
   loadAndWait,
+  PDI,
   scrollIntoView,
   selectEditor,
   selectEditors,
@@ -42,7 +44,9 @@ import {
   waitForPointerUp,
   waitForSelectedEditor,
   waitForSerialized,
+  waitForTextToBe,
   waitForTimeout,
+  withPages,
 } from "./test_utils.mjs";
 import fs from "fs";
 import path from "path";
@@ -52,6 +56,18 @@ const __dirname = import.meta.dirname;
 const selectAll = selectEditors.bind(null, "highlight");
 
 const switchToHighlight = switchToEditor.bind(null, "Highlight");
+
+function withHighlight(file, callback, options) {
+  return withPages(
+    file,
+    ".annotationEditorLayer",
+    async (browserName, page) => {
+      await switchToHighlight(page);
+      await callback(browserName, page);
+    },
+    { options }
+  );
+}
 
 describe("Highlight Editor", () => {
   describe("Editor must be removed without exception", () => {
@@ -71,9 +87,7 @@ describe("Highlight Editor", () => {
           await switchToHighlight(page);
 
           await highlightSpan(page, 1, "Abstract");
-          await page.waitForFunction(
-            `document.getElementById("viewer-alert").textContent === "Highlight added"`
-          );
+          await waitForTextToBe(page, "#viewer-alert", "Highlight added");
 
           const oneToOne = Array.from(new Array(13).keys(), n => n + 2).concat(
             Array.from(new Array(13).keys(), n => 13 - n)
@@ -160,12 +174,10 @@ describe("Highlight Editor", () => {
             `.page[data-page-number = "1"] svg.highlightOutline.selected`
           );
 
-          const usedColor = await page.evaluate(() => {
-            const highlight = document.querySelector(
-              `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`
-            );
-            return highlight.getAttribute("fill");
-          });
+          const usedColor = await page.$eval(
+            `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`,
+            highlight => highlight.getAttribute("fill")
+          );
 
           expect(usedColor).withContext(`In ${browserName}`).toEqual("#AB0000");
         })
@@ -613,6 +625,47 @@ describe("Highlight Editor", () => {
     });
   });
 
+  describe("Free highlight drawing state", () => {
+    let pages;
+
+    beforeEach(async () => {
+      pages = await loadAndWait("empty.pdf", ".annotationEditorLayer");
+    });
+
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    it("must be cleared when the pointer is released outside the text layer", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          await switchToHighlight(page);
+
+          const rect = await getRect(page, ".textLayer");
+          const x = rect.x + 40;
+          const y = rect.y + 40;
+          const clickHandle = await waitForPointerUp(page);
+
+          await page.mouse.move(x, y);
+          await page.mouse.down();
+          await page.waitForSelector(".textLayer.highlighting.free");
+          await page.mouse.move(x + 40, y + 40);
+          await page.mouse.move(rect.x - 10, y);
+          await page.mouse.up();
+          await awaitPromise(clickHandle);
+
+          await page.waitForSelector(".textLayer.highlighting:not(.free)", {
+            visible: true,
+          });
+          const isFree = await page.$eval(".textLayer", element =>
+            element.classList.contains("free")
+          );
+          expect(isFree).withContext(`In ${browserName}`).toEqual(false);
+        })
+      );
+    });
+  });
+
   describe("Highlight with the keyboard", () => {
     let pages;
 
@@ -654,12 +707,10 @@ describe("Highlight Editor", () => {
 
           await page.waitForSelector(sel);
 
-          const [w, h] = await page.evaluate(s => {
-            const {
-              style: { width, height },
-            } = document.querySelector(s);
-            return [parseFloat(width), parseFloat(height)];
-          }, sel);
+          const [w, h] = await page.$eval(sel, ({ style }) => [
+            parseFloat(style.width),
+            parseFloat(style.height),
+          ]);
 
           // w & h are the width and height of the highlight in percent.
           // We expect the highlight to be around 73% wide and 9% high.
@@ -667,10 +718,10 @@ describe("Highlight Editor", () => {
           // layer we can't be sure of the dimensions.
           expect(Math.abs(w - 73) <= 2)
             .withContext(`In ${browserName}`)
-            .toBe(true);
+            .toBeTrue();
           expect(Math.abs(h - 9) <= 2)
             .withContext(`In ${browserName}`)
-            .toBe(true);
+            .toBeTrue();
         })
       );
     });
@@ -745,16 +796,16 @@ describe("Highlight Editor", () => {
 
           expect(Math.abs(rectDiv.x - rectSVG.x) <= 2)
             .withContext(`In ${browserName}`)
-            .toBe(true);
+            .toBeTrue();
           expect(Math.abs(rectDiv.y - rectSVG.y) <= 2)
             .withContext(`In ${browserName}`)
-            .toBe(true);
+            .toBeTrue();
           expect(Math.abs(rectDiv.height - rectSVG.height) <= 2)
             .withContext(`In ${browserName}`)
-            .toBe(true);
+            .toBeTrue();
           expect(Math.abs(rectDiv.width - rectSVG.width) <= 2)
             .withContext(`In ${browserName}`)
-            .toBe(true);
+            .toBeTrue();
         })
       );
     });
@@ -783,12 +834,10 @@ describe("Highlight Editor", () => {
           await switchToHighlight(page);
 
           await highlightSpan(page, 1, "Questions courantes", 0.75, 0.5);
-          const usedColor = await page.evaluate(() => {
-            const highlight = document.querySelector(
-              `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`
-            );
-            return highlight.getAttribute("fill");
-          });
+          const usedColor = await page.$eval(
+            `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`,
+            highlight => highlight.getAttribute("fill")
+          );
 
           expect(usedColor).withContext(`In ${browserName}`).toEqual("#AB0000");
         })
@@ -833,12 +882,10 @@ describe("Highlight Editor", () => {
           await awaitPromise(clickHandle);
 
           await page.waitForSelector(getEditorSelector(0));
-          const usedColor = await page.evaluate(() => {
-            const highlight = document.querySelector(
-              `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`
-            );
-            return highlight.getAttribute("fill");
-          });
+          const usedColor = await page.$eval(
+            `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`,
+            highlight => highlight.getAttribute("fill")
+          );
 
           expect(usedColor).withContext(`In ${browserName}`).toEqual("#AB0000");
         })
@@ -886,10 +933,10 @@ describe("Highlight Editor", () => {
           });
           expect(editingEvent.isEditing)
             .withContext(`In ${browserName}`)
-            .toBe(false);
+            .toBeFalse();
           expect(editingEvent.hasSelectedText)
             .withContext(`In ${browserName}`)
-            .toBe(true);
+            .toBeTrue();
 
           // Click somewhere to unselect the current selection.
           await page.mouse.click(rect.x + rect.width + 10, y, { count: 1 });
@@ -901,7 +948,7 @@ describe("Highlight Editor", () => {
           });
           expect(editingEvent.hasSelectedText)
             .withContext(`In ${browserName}`)
-            .toBe(false);
+            .toBeFalse();
 
           await page.mouse.click(x, y, { count: 2, delay: 100 });
           await page.waitForFunction(() => window.editingEvents.length > 0);
@@ -913,12 +960,10 @@ describe("Highlight Editor", () => {
           });
 
           await page.waitForSelector(getEditorSelector(0));
-          const usedColor = await page.evaluate(() => {
-            const highlight = document.querySelector(
-              `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`
-            );
-            return highlight.getAttribute("fill");
-          });
+          const usedColor = await page.$eval(
+            `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`,
+            highlight => highlight.getAttribute("fill")
+          );
 
           expect(usedColor).withContext(`In ${browserName}`).toEqual("#AB0000");
         })
@@ -968,13 +1013,14 @@ describe("Highlight Editor", () => {
             1
           );
           await page.keyboard.press("ArrowUp");
-          const [text, offset] = await page.evaluate(() => {
+          const caret = await page.evaluate(() => {
             const selection = window.getSelection();
             return [selection.anchorNode.textContent, selection.anchorOffset];
           });
 
-          expect(text).withContext(`In ${browserName}`).toEqual("Abstract");
-          expect(offset).withContext(`In ${browserName}`).toEqual(1);
+          expect(caret)
+            .withContext(`In ${browserName}`)
+            .toEqual(["Abstract\n", 1]);
         })
       );
     });
@@ -995,12 +1041,10 @@ describe("Highlight Editor", () => {
           await page.keyboard.up("Shift");
 
           await page.waitForSelector(getEditorSelector(0));
-          const usedColor = await page.evaluate(() => {
-            const highlight = document.querySelector(
-              `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`
-            );
-            return highlight.getAttribute("fill");
-          });
+          const usedColor = await page.$eval(
+            `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`,
+            highlight => highlight.getAttribute("fill")
+          );
 
           expect(usedColor).withContext(`In ${browserName}`).toEqual("#AB0000");
         })
@@ -1159,60 +1203,33 @@ describe("Highlight Editor", () => {
     });
   });
 
-  describe("Quadpoints must be correct", () => {
-    let pages;
+  describe("Highlight quad points", () => {
+    async function checkQuadPoints(file, text, expected, xRatio) {
+      await withHighlight(file, async (browserName, page) => {
+        await highlightSpan(page, 1, text, xRatio);
+        await waitForSerialized(page, 1);
+        const points = await getFirstSerialized(page, e => e.quadPoints);
+        expect(points.length).withContext(browserName).toEqual(expected.length);
+        expect(points.every((x, i) => Math.abs(x - expected[i]) <= 5))
+          .withContext(`In ${browserName} (got ${points})`)
+          .toBeTrue();
+      });
+    }
 
-    beforeEach(async () => {
-      pages = await loadAndWait("tracemonkey.pdf", ".annotationEditorLayer");
-    });
-
-    afterEach(async () => {
-      await closePages(pages);
-    });
-
-    it("must check that the quadpoints for an highlight are almost correct", async () => {
-      await Promise.all(
-        pages.map(async ([browserName, page]) => {
-          await switchToHighlight(page);
-
-          await highlightSpan(page, 1, "Languages");
-          await waitForSerialized(page, 1);
-          const quadPoints = await getFirstSerialized(page, e => e.quadPoints);
-          // Expected quadPoints tL, tR, bL, bR with bL coordinate.
-          const expected = [263, 696, 346, 696, 263, 674, 346, 674];
-          expect(quadPoints.every((x, i) => Math.abs(x - expected[i]) <= 5))
-            .withContext(`In ${browserName}`)
-            .toBeTrue();
-        })
+    it("positions the highlight over the selected word", async () => {
+      await checkQuadPoints(
+        "tracemonkey.pdf",
+        "Languages",
+        [263, 696, 346, 696, 263, 674, 346, 674]
       );
     });
-  });
 
-  describe("Quadpoints must be correct when they're in a translated page", () => {
-    let pages;
-
-    beforeEach(async () => {
-      pages = await loadAndWait("issue18360.pdf", ".annotationEditorLayer");
-    });
-
-    afterEach(async () => {
-      await closePages(pages);
-    });
-
-    it("must check that the quadpoints for an highlight are almost correct", async () => {
-      await Promise.all(
-        pages.map(async ([browserName, page]) => {
-          await switchToHighlight(page);
-
-          await highlightSpan(page, 1, "Hello World", 0.25);
-          await waitForSerialized(page, 1);
-          const quadPoints = await getFirstSerialized(page, e => e.quadPoints);
-          // Expected quadPoints tL, tR, bL, bR with bL coordinate.
-          const expected = [148, 637, 176, 637, 148, 624, 176, 624];
-          expect(quadPoints.every((x, i) => Math.abs(x - expected[i]) <= 5))
-            .withContext(`In ${browserName} (got ${quadPoints})`)
-            .toBeTrue();
-        })
+    it("accounts for a translated page", async () => {
+      await checkQuadPoints(
+        "issue18360.pdf",
+        "Hello World",
+        [148, 637, 176, 637, 148, 624, 176, 624],
+        0.25
       );
     });
   });
@@ -1374,12 +1391,10 @@ describe("Highlight Editor", () => {
             await page.click(".textLayer .highlightButton");
 
             await page.waitForSelector(getEditorSelector(editorId));
-            const usedColor = await page.evaluate(() => {
-              const highlight = document.querySelector(
-                `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`
-              );
-              return highlight.getAttribute("fill");
-            });
+            const usedColor = await page.$eval(
+              `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`,
+              highlight => highlight.getAttribute("fill")
+            );
 
             expect(usedColor)
               .withContext(`In ${browserName}`)
@@ -1391,6 +1406,58 @@ describe("Highlight Editor", () => {
           // Disable editing mode, and highlight another string (issue 19369).
           await switchToHighlight(page, /* disable */ true);
           await floatingHighlight("Introduction", 1);
+        })
+      );
+    });
+  });
+
+  describe("Floating highlight button in a RTL locale", () => {
+    let pages;
+
+    beforeEach(async () => {
+      pages = await loadAndWait(
+        "tracemonkey.pdf",
+        ".annotationEditorLayer",
+        60,
+        null,
+        { locale: "ar" }
+      );
+    });
+
+    afterEach(async () => {
+      await closePages(pages);
+    });
+
+    it("must check that the floating toolbar is next to the selected text", async () => {
+      await Promise.all(
+        pages.map(async ([browserName, page]) => {
+          const { x, y, width, height } = await getSpanRectFromText(
+            page,
+            1,
+            "Abstract"
+          );
+          await page.mouse.click(x + width / 2, y + height / 2, {
+            count: 2,
+            delay: 100,
+          });
+
+          await page.waitForSelector(".textLayer .editToolbar", {
+            visible: true,
+          });
+          const [left, actualHeight, offsetHeight] = await page.$eval(
+            ".textLayer .editToolbar",
+            toolbar => {
+              const rect = toolbar.getBoundingClientRect();
+              return [rect.left, rect.height, toolbar.offsetHeight];
+            }
+          );
+          expect(actualHeight)
+            .withContext(`Toolbar height in ${browserName}`)
+            .toBeCloseTo(offsetHeight, 0);
+
+          // In RTL, the left edge of the toolbar is aligned on the left edge
+          // of the selection (bug 2060032).
+          expect(left).withContext(`In ${browserName}`).toBeCloseTo(x, 0);
         })
       );
     });
@@ -1726,27 +1793,21 @@ describe("Highlight Editor", () => {
     it("must check that an existing highlight is ignored on hovering", async () => {
       await Promise.all(
         pages.map(async ([browserName, page]) => {
-          if (navigator.platform.includes("Win")) {
-            pending("Fails consistently on Windows (issue #20136).");
-          }
-
           await switchToHighlight(page);
 
-          const rect = await getSpanRectFromText(
-            page,
-            1,
-            "ternative compilation technique for dynamically-typed languages"
-          );
+          const text =
+            "ternative compilation technique for dynamically-typed languages";
+          // A triple-click can create highlights on both its second and third
+          // clicks.
+          await highlightSpan(page, 1, text);
           const editorSelector = getEditorSelector(0);
-          const x = Math.round(rect.x + rect.width / 2);
-          let y = Math.round(rect.y + rect.height / 2);
-          await page.mouse.click(x, y, { count: 3, delay: 100 });
-          await page.waitForSelector(editorSelector);
           await waitForSerialized(page, 1);
           await unselectEditor(page, editorSelector);
 
           const clickHandle = await waitForPointerUp(page);
-          y = rect.y - 3 * rect.height;
+          const rect = await getSpanRectFromText(page, 1, text);
+          const x = Math.round(rect.x + rect.width / 2);
+          let y = rect.y - 3 * rect.height;
           await page.mouse.move(x, y);
 
           const counterHandle = await page.evaluateHandle(sel => {
@@ -1815,12 +1876,10 @@ describe("Highlight Editor", () => {
           await page.click(".textLayer .highlightButton");
 
           await page.waitForSelector(getEditorSelector(0));
-          const usedColor = await page.evaluate(() => {
-            const highlight = document.querySelector(
-              `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`
-            );
-            return highlight.getAttribute("fill");
-          });
+          const usedColor = await page.$eval(
+            `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`,
+            highlight => highlight.getAttribute("fill")
+          );
 
           expect(usedColor).withContext(`In ${browserName}`).toEqual("#AB0000");
         })
@@ -2001,51 +2060,30 @@ describe("Highlight Editor", () => {
     });
   });
 
-  describe("Free Highlight with an image in the struct tree", () => {
-    let pages;
+  it("draws a free highlight on an image in the struct tree", async () => {
+    await withHighlight(
+      "bug1708040.pdf",
+      async (browserName, page) => {
+        const rect = await getRect(page, `.textLayer span[role="img"]`);
 
-    beforeEach(async () => {
-      pages = await loadAndWait(
-        "bug1708040.pdf",
-        ".annotationEditorLayer",
-        null,
-        null,
-        { highlightEditorColors: "red=#AB0000" }
-      );
-    });
+        const x = rect.x + rect.width / 2;
+        const y = rect.y + rect.height / 2;
+        const clickHandle = await waitForPointerUp(page);
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(rect.x - 1, rect.y - 1);
+        await page.mouse.up();
+        await awaitPromise(clickHandle);
 
-    afterEach(async () => {
-      await closePages(pages);
-    });
-
-    it("must check that it's possible to draw on an image in a struct tree", async () => {
-      await Promise.all(
-        pages.map(async ([browserName, page]) => {
-          await switchToHighlight(page);
-
-          const rect = await getRect(page, `.textLayer span[role="img"]`);
-
-          const x = rect.x + rect.width / 2;
-          const y = rect.y + rect.height / 2;
-          const clickHandle = await waitForPointerUp(page);
-          await page.mouse.move(x, y);
-          await page.mouse.down();
-          await page.mouse.move(rect.x - 1, rect.y - 1);
-          await page.mouse.up();
-          await awaitPromise(clickHandle);
-
-          await page.waitForSelector(getEditorSelector(0));
-          const usedColor = await page.evaluate(() => {
-            const highlight = document.querySelector(
-              `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`
-            );
-            return highlight.getAttribute("fill");
-          });
-
-          expect(usedColor).withContext(`In ${browserName}`).toEqual("#AB0000");
-        })
-      );
-    });
+        await page.waitForSelector(getEditorSelector(0));
+        const usedColor = await page.$eval(
+          '.page[data-page-number="1"] .canvasWrapper > svg.highlight',
+          highlight => highlight.getAttribute("fill")
+        );
+        expect(usedColor).withContext(browserName).toEqual("#AB0000");
+      },
+      { highlightEditorColors: "red=#AB0000" }
+    );
   });
 
   describe("Undo deletion popup has the expected behaviour", () => {
@@ -2275,9 +2313,7 @@ describe("Highlight Editor", () => {
           const pdfData = fs.readFileSync(pdfPath).toString("base64");
           const dataTransfer = await page.evaluateHandle(data => {
             const transfer = new DataTransfer();
-            const view = Uint8Array.from(atob(data), code =>
-              code.charCodeAt(0)
-            );
+            const view = Uint8Array.fromBase64(data);
             const file = new File([view], "basicapi.pdf", {
               type: "application/pdf",
             });
@@ -2285,31 +2321,23 @@ describe("Highlight Editor", () => {
             return transfer;
           }, pdfData);
 
-          const dropSelector = "#viewer";
-          await page.evaluate(
-            (transfer, selector) => {
-              const dropTarget = document.querySelector(selector);
-              const event = new DragEvent("dragstart", {
+          await page.$eval(
+            "#viewer",
+            (dropTarget, transfer) => {
+              let event = new DragEvent("dragstart", {
                 dataTransfer: transfer,
               });
               dropTarget.dispatchEvent(event);
-            },
-            dataTransfer,
-            dropSelector
-          );
 
-          await page.evaluate(
-            (transfer, selector) => {
-              const dropTarget = document.querySelector(selector);
-              const event = new DragEvent("drop", {
+              event = new DragEvent("drop", {
                 dataTransfer: transfer,
                 bubbles: true,
               });
               dropTarget.dispatchEvent(event);
             },
-            dataTransfer,
-            dropSelector
+            dataTransfer
           );
+
           await page.waitForSelector("#editorUndoBar", { hidden: true });
         })
       );
@@ -2326,20 +2354,11 @@ describe("Highlight Editor", () => {
           await page.waitForSelector(`${editorSelector} button.deleteButton`);
           await page.click(`${editorSelector} button.deleteButton`);
           await waitForSerialized(page, 0);
-
-          await page.waitForFunction(() => {
-            const messageElement = document.querySelector(
-              "#editorUndoBarMessage"
-            );
-            return messageElement && messageElement.textContent.trim() !== "";
-          });
-
-          const message = await page.waitForSelector("#editorUndoBarMessage");
-          const messageText = await page.evaluate(
-            el => el.textContent,
-            message
+          await waitForTextToBe(
+            page,
+            "#editorUndoBarMessage",
+            "Highlight removed"
           );
-          expect(messageText).toContain("Highlight removed");
         })
       );
     });
@@ -2356,25 +2375,11 @@ describe("Highlight Editor", () => {
           await page.waitForSelector(`${editorSelector} button.deleteButton`);
           await page.click(`${editorSelector} button.deleteButton`);
           await waitForSerialized(page, 0);
-
-          await page.waitForFunction(() => {
-            const messageElement = document.querySelector(
-              "#editorUndoBarMessage"
-            );
-            return messageElement && messageElement.textContent.trim() !== "";
-          });
-
-          const message = await page.waitForSelector("#editorUndoBarMessage");
-          const messageText = await page.evaluate(
-            el => el.textContent,
-            message
+          await waitForTextToBe(
+            page,
+            "#editorUndoBarMessage",
+            `${FSI}2${PDI} annotations removed`
           );
-
-          // Cleans the message text by removing all non-ASCII characters.
-          // It eliminates any invisible characters such as directional marks
-          // that interfere with string comparisons
-          const cleanMessage = messageText.replaceAll(/\P{ASCII}/gu, "");
-          expect(cleanMessage).toContain(`2 annotations removed`);
         })
       );
     });
@@ -2631,11 +2636,8 @@ describe("Highlight Editor", () => {
         pages.map(async ([browserName, page]) => {
           await switchToHighlight(page);
 
-          await page.evaluate(() => {
-            // Take the first span which contains "Trace-based Just-in-Time..."
-            const root = document.querySelector(
-              ".page[data-page-number='1'] > .textLayer"
-            );
+          // Take the first span which contains "Trace-based Just-in-Time..."
+          await page.$eval(".page[data-page-number='1'] > .textLayer", root => {
             const iter = document.createNodeIterator(
               root,
               NodeFilter.SHOW_TEXT
@@ -2653,12 +2655,10 @@ describe("Highlight Editor", () => {
             `.page[data-page-number = "1"] svg.highlightOutline.selected`
           );
 
-          const usedColor = await page.evaluate(() => {
-            const highlight = document.querySelector(
-              `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`
-            );
-            return highlight.getAttribute("fill");
-          });
+          const usedColor = await page.$eval(
+            `.page[data-page-number = "1"] .canvasWrapper > svg.highlight`,
+            highlight => highlight.getAttribute("fill")
+          );
 
           expect(usedColor).withContext(`In ${browserName}`).toEqual("#AB0000");
         })
@@ -2706,11 +2706,9 @@ describe("Highlight Editor", () => {
 
           await page.waitForSelector(editorSelector);
 
-          const count = await page.evaluate(
-            () =>
-              document.querySelectorAll(
-                `.page[data-page-number = "1"] .annotationEditorLayer .highlightEditor`
-              ).length
+          const count = await page.$$eval(
+            `.page[data-page-number = "1"] .annotationEditorLayer .highlightEditor`,
+            editors => editors.length
           );
           expect(count).withContext(`In ${browserName}`).toEqual(8);
         })

@@ -48,9 +48,6 @@ class CommentManager {
     hasForcedColors,
     globalAbortSignal
   ) {
-    const dateFormat = new Intl.DateTimeFormat(undefined, {
-      dateStyle: "long",
-    });
     this.dialogElement = commentDialog.dialog;
     this.#dialog = new CommentDialog(
       commentDialog,
@@ -58,18 +55,12 @@ class CommentManager {
       eventBus,
       ltr
     );
-    this.#popup = new CommentPopup(
-      eventBus,
-      dateFormat,
-      ltr,
-      this.dialogElement
-    );
+    this.#popup = new CommentPopup(eventBus, ltr, this.dialogElement);
     this.#sidebar = new CommentSidebar(
       sidebar,
       eventBus,
       linkService,
       this.#popup,
-      dateFormat,
       ltr,
       globalAbortSignal
     );
@@ -132,7 +123,7 @@ class CommentManager {
     return this.#hasForcedColors
       ? null
       : findContrastColor(
-          applyOpacity(...color, opacity ?? 1),
+          applyOpacity(color, opacity ?? 1),
           CSSConstants.commentForegroundColor
         );
   }
@@ -158,8 +149,6 @@ class CommentSidebar extends Sidebar {
   #commentsList;
 
   #commentCount;
-
-  #dateFormat;
 
   #sidebarTitle;
 
@@ -189,7 +178,6 @@ class CommentSidebar extends Sidebar {
     eventBus,
     linkService,
     popup,
-    dateFormat,
     ltr,
     globalAbortSignal
   ) {
@@ -206,7 +194,6 @@ class CommentSidebar extends Sidebar {
     this.#linkService = linkService;
     this.#closeButton = closeButton;
     this.#popup = popup;
-    this.#dateFormat = dateFormat;
     this.#eventBus = eventBus;
 
     closeButton.addEventListener("click", () => {
@@ -270,9 +257,7 @@ class CommentSidebar extends Sidebar {
     if (ids.length === 0 || !this.#idsToElements) {
       return;
     }
-    if (
-      new Set(this.#idsToElements.keys()).difference(new Set(ids)).size === 0
-    ) {
+    if (new Set(this.#idsToElements.keys()).isSubsetOf(new Set(ids))) {
       this.#removeAll();
       return;
     }
@@ -450,9 +435,15 @@ class CommentSidebar extends Sidebar {
   }
 
   #setDate(element, date) {
-    date = PDFDateString.toDateObject(date);
-    element.dateTime = date.toISOString();
-    element.textContent = this.#dateFormat.format(date);
+    const dateObj = PDFDateString.toDateObject(date);
+    if (dateObj) {
+      element.setAttribute("data-l10n-id", "pdfjs-annotation-date-time-string");
+      element.setAttribute(
+        "data-l10n-args",
+        JSON.stringify({ dateObj: dateObj.valueOf() })
+      );
+      element.dateTime = dateObj.toISOString();
+    }
   }
 
   #setText(element, richText, contentsObj) {
@@ -588,10 +579,9 @@ class CommentSidebar extends Sidebar {
     if (a.rect[1] !== b.rect[1]) {
       return b.rect[1] - a.rect[1];
     }
-    if (a.rect[2] !== b.rect[2]) {
-      return a.rect[2] - b.rect[2];
-    }
-    return a.id.localeCompare(b.id);
+    return a.rect[2] !== b.rect[2]
+      ? a.rect[2] - b.rect[2]
+      : a.id.localeCompare(b.id);
   }
 }
 
@@ -611,6 +601,8 @@ class CommentDialog {
   #title;
 
   #saveButton;
+
+  #saveButtonLabel;
 
   #uiManager;
 
@@ -637,6 +629,7 @@ class CommentDialog {
     this.#overlayManager = overlayManager;
     this.#eventBus = eventBus;
     this.#saveButton = saveButton;
+    this.#saveButtonLabel = saveButton.firstElementChild;
     this.#title = title;
     this.#isLTR = ltr;
 
@@ -744,7 +737,7 @@ class CommentDialog {
         "data-l10n-id",
         "pdfjs-editor-edit-comment-dialog-title-when-editing"
       );
-      this.#saveButton.setAttribute(
+      this.#saveButtonLabel.setAttribute(
         "data-l10n-id",
         "pdfjs-editor-edit-comment-dialog-save-button-when-editing"
       );
@@ -753,7 +746,7 @@ class CommentDialog {
         "data-l10n-id",
         "pdfjs-editor-edit-comment-dialog-title-when-adding"
       );
-      this.#saveButton.setAttribute(
+      this.#saveButtonLabel.setAttribute(
         "data-l10n-id",
         "pdfjs-editor-edit-comment-dialog-save-button-when-adding"
       );
@@ -866,8 +859,6 @@ class CommentPopup {
 
   #commentDialog;
 
-  #dateFormat;
-
   #editor = null;
 
   #isLTR;
@@ -892,9 +883,8 @@ class CommentPopup {
 
   #visible = false;
 
-  constructor(eventBus, dateFormat, ltr, commentDialog) {
+  constructor(eventBus, ltr, commentDialog) {
     this.#eventBus = eventBus;
-    this.#dateFormat = dateFormat;
     this.#isLTR = ltr;
     this.#commentDialog = commentDialog;
     this.sidebar = null;
@@ -1098,6 +1088,7 @@ class CommentPopup {
 
     if (isSelected) {
       visibility ??=
+        // eslint-disable-next-line unicorn/prefer-logical-operator-over-ternary
         this.#editor === editor ? !this.#selected || !this.#visible : true;
     } else {
       if (this.#selected) {
@@ -1155,9 +1146,19 @@ class CommentPopup {
         this.#text
       );
     }
-    this.#time.textContent = this.#dateFormat.format(
-      PDFDateString.toDateObject(modificationDate || creationDate)
-    );
+    const time = this.#time,
+      dateObj = PDFDateString.toDateObject(modificationDate || creationDate);
+    if (dateObj) {
+      time.setAttribute("data-l10n-id", "pdfjs-annotation-date-time-string");
+      time.setAttribute(
+        "data-l10n-args",
+        JSON.stringify({ dateObj: dateObj.valueOf() })
+      );
+    } else {
+      time.removeAttribute("data-l10n-id");
+      time.removeAttribute("data-l10n-args");
+      time.textContent = "";
+    }
     this.#setPosition(
       ...editor.commentPopupPosition,
       /* correctPosition = */ editor.hasDefaultPopupPosition()

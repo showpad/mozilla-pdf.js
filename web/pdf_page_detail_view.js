@@ -54,6 +54,11 @@ class PDFPageDetailView extends BasePDFPageView {
     super.renderingState = state;
   }
 
+  _resetCanvas() {
+    super._resetCanvas();
+    this.pageView.drawLayer?.refreshSelection();
+  }
+
   reset({ keepCanvas = false } = {}) {
     const renderingCancelled =
       this.renderingCancelled ||
@@ -292,11 +297,13 @@ class PDFPageDetailView extends BasePDFPageView {
     const renderingPromise = this._drawCanvas(
       this._getRenderingContext(canvas, transform),
       () => {
-        // If the rendering is cancelled, keep the old canvas visible.
-        this.canvas?.remove();
+        // Preserve the previous canvas on cancellation.
+        this._resetCanvas();
         this.canvas = prevCanvas;
       },
       () => {
+        this.pageView.drawLayer?.refreshSelection(this.canvas);
+        this.pageView._refreshAnnotationLayer();
         this.dispatchPageRendered(
           /* cssTransform */ false,
           /* isDetailView */ true

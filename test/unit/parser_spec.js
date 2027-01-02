@@ -32,7 +32,7 @@ describe("parser", function () {
           allowStreams: true,
         });
 
-        parser.inlineStreamSkipEI(input);
+        parser.inlineStreamSkipEI(input, 0);
         expect(input.pos).toEqual(string.indexOf("Q"));
         expect(input.peekByte()).toEqual(0x51); // 'Q'
       });
@@ -47,7 +47,7 @@ describe("parser", function () {
           allowStreams: true,
         });
 
-        parser.inlineStreamSkipEI(input);
+        parser.inlineStreamSkipEI(input, 0);
         expect(input.pos).toEqual(string.length);
         expect(input.peekByte()).toEqual(-1);
       });
@@ -120,7 +120,7 @@ describe("parser", function () {
                 "work-around rounding bugs in Chromium browsers."
             );
 
-            expect(true).toEqual(true);
+            expect(true).toBeTrue();
             continue;
           }
           expect(result).toEqual(expected);
@@ -220,8 +220,14 @@ describe("parser", function () {
 
     describe("getName", function () {
       it("should handle Names with invalid usage of NUMBER SIGN (#)", function () {
-        const inputNames = ["/# 680 0 R", "/#AQwerty", "/#A<</B"];
-        const expectedNames = ["#", "#AQwerty", "#A"];
+        const inputNames = [
+          "/# 680 0 R",
+          "/#AQwerty",
+          "/#A<</B",
+          "/AB#",
+          "/AB#1",
+        ];
+        const expectedNames = ["#", "#AQwerty", "#A", "AB#", "AB#1"];
 
         for (let i = 0, ii = inputNames.length; i < ii; i++) {
           const input = new StringStream(inputNames[i]);
@@ -270,7 +276,7 @@ describe("parser", function () {
         ">>\n" +
         "endobj"
       );
-      expect(Linearization.create(stream1)).toEqual(null);
+      expect(Linearization.create(stream1)).toBeNull();
 
       // Linearization dictionary with invalid version number.
       // prettier-ignore
@@ -281,7 +287,7 @@ describe("parser", function () {
         ">>\n" +
         "endobj"
       );
-      expect(Linearization.create(stream2)).toEqual(null);
+      expect(Linearization.create(stream2)).toBeNull();
     });
 
     it("should accept a valid linearization dictionary", function () {
@@ -332,11 +338,8 @@ describe("parser", function () {
       );
         expect(function () {
           return Linearization.create(stream1);
-        }).toThrow(
-          new Error(
-            'The "L" parameter in the linearization ' +
-              "dictionary does not equal the stream length."
-          )
+        }).toThrowError(
+          'The "L" parameter in the linearization dictionary does not equal the stream length.'
         );
 
         // The /E parameter should not be zero.
@@ -356,10 +359,8 @@ describe("parser", function () {
       );
         expect(function () {
           return Linearization.create(stream2);
-        }).toThrow(
-          new Error(
-            'The "E" parameter in the linearization dictionary is invalid.'
-          )
+        }).toThrowError(
+          'The "E" parameter in the linearization dictionary is invalid.'
         );
 
         // The /O parameter should be an integer.
@@ -379,10 +380,8 @@ describe("parser", function () {
       );
         expect(function () {
           return Linearization.create(stream3);
-        }).toThrow(
-          new Error(
-            'The "O" parameter in the linearization dictionary is invalid.'
-          )
+        }).toThrowError(
+          'The "O" parameter in the linearization dictionary is invalid.'
         );
       }
     );
@@ -405,9 +404,7 @@ describe("parser", function () {
       );
       expect(function () {
         return Linearization.create(stream1);
-      }).toThrow(
-        new Error("Hint array in the linearization dictionary is invalid.")
-      );
+      }).toThrowError("Hint array in the linearization dictionary is invalid.");
 
       // The hint array should contain two, or four, elements.
       // prettier-ignore
@@ -426,9 +423,7 @@ describe("parser", function () {
       );
       expect(function () {
         return Linearization.create(stream2);
-      }).toThrow(
-        new Error("Hint array in the linearization dictionary is invalid.")
-      );
+      }).toThrowError("Hint array in the linearization dictionary is invalid.");
 
       // The hint array should not contain zero.
       // prettier-ignore
@@ -447,9 +442,7 @@ describe("parser", function () {
       );
       expect(function () {
         return Linearization.create(stream3);
-      }).toThrow(
-        new Error("Hint (2) in the linearization dictionary is invalid.")
-      );
+      }).toThrowError("Hint (2) in the linearization dictionary is invalid.");
     });
   });
 });
